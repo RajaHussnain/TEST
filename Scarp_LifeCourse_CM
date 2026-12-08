@@ -1,6 +1,5 @@
-RCM2_Data <- RCM1_Data %>%
-  filter(FIRST_excl_ar == 0) %>%
-  filter(aterpnr == 0) %>%
-  filter(alder < 95) %>%
-  left_join(CDR, by = c("lopnr")) %>%
-  mutate(EOS_Date = as.Date("2023-12-31"))
+Death_Data <- CDR %>%
+  ungroup() %>%
+  select(lopnr, Death_dt) %>%
+  distinct() %>%
+  mutate(Death_dt = as.Date(Death_dt))
