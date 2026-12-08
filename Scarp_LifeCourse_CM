@@ -1,5 +1,236 @@
+
+################################################################
+################ PREPARE PATIENT SURVIVAL DATA #################
+################################################################
+
+library(dplyr)
+
+# End of study
+EOS_Date <- as.Date("2023-12-31")
+
+################################################################
+# 1. Prepare mortality data
+################################################################
+
 Death_Data <- CDR %>%
   ungroup() %>%
-  select(lopnr, Death_dt) %>%
-  distinct() %>%
-  mutate(Death_dt = as.Date(Death_dt))
+  select(
+    lopnr,
+    Death_dt,
+    ev_do,
+    ev_cvdo,
+    ev_scddo
+  ) %>%
+  mutate(
+    Death_dt = as.Date(Death_dt)
+  ) %>%
+  distinct()
+
+# Check for duplicates in mortality data
+Death_Duplicates <- Death_Data %>%
+  count(lopnr) %>%
+  filter(n > 1)
+
+print(Death_Duplicates)
+
+# Stop if duplicated identifiers exist
+stopifnot(nrow(Death_Duplicates) == 0)
+
+
+################################################################
+# 2. Function to prepare patient survival data
+################################################################
+
+Prepare_Patient_Survival <- function(Data, Disease) {
+
+  Data %>%
+    ungroup() %>%
+
+    # Apply exclusion criteria
+    filter(
+      FIRST_excl_ar == 0,
+      aterpnr == 0,
+      alder < 95
+    ) %>%
+
+    # Select relevant patient variables
+    select(
+      lopnr,
+      FIRST_DATE,
+      alder
+    ) %>%
+    distinct() %>%
+
+    # Add mortality information
+    left_join(Death_Data, by = "lopnr") %>%
+
+    mutate(
+
+      # Study information
+      Disease = Disease,
+      Group = "CM",
+      FIRST_DATE = as.Date(FIRST_DATE),
+      EOS_Date = as.Date("2023-12-31"),
+
+      # Quality control
+      QC = case_when(
+        is.na(lopnr) ~ "Missing identifier",
+        is.na(FIRST_DATE) ~ "Missing index date",
+        FIRST_DATE > EOS_Date ~ "Index after EOS",
+        !is.na(Death_dt) &
+          Death_dt < FIRST_DATE ~ "Death before index",
+        TRUE ~ "OK"
+      ),
+
+      # All-cause death during follow-up
+      Event = if_else(
+        !is.na(Death_dt) &
+          Death_dt >= FIRST_DATE &
+          Death_dt <= EOS_Date,
+        1L, 0L
+      ),
+
+      # Update mortality indicators within follow-up
+      ev_do = Event,
+
+      ev_cvdo = if_else(
+        Event == 1L,
+        as.integer(ev_cvdo),
+        0L
+      ),
+
+      ev_scddo = if_else(
+        Event == 1L,
+        as.integer(ev_scddo),
+        0L
+      ),
+
+      # End of individual follow-up
+      End_Date = if_else(
+        Event == 1L,
+        Death_dt,
+        EOS_Date
+      ),
+
+      # Follow-up time
+      Time_days = as.numeric(End_Date - FIRST_DATE),
+      Time_years = Time_days / 365.25
+
+    )
+}
+
+
+################################################################
+# 3. Prepare datasets for each cardiomyopathy subtype
+################################################################
+
+Total_CM_Surv <- Prepare_Patient_Survival(
+  Total_CM1_Data, "All CM"
+)
+
+DCM_Surv <- Prepare_Patient_Survival(
+  DCM1_Data, "DCM"
+)
+
+HCM_Surv <- Prepare_Patient_Survival(
+  HCM_CM1_Data, "HCM"
+)
+
+RCM_Surv <- Prepare_Patient_Survival(
+  RCM1_Data, "RCM"
+)
+
+
+################################################################
+# 4. Combine patient datasets for quality control
+################################################################
+
+Patient_Surv_All <- bind_rows(
+  Total_CM_Surv,
+  DCM_Surv,
+  HCM_Surv,
+  RCM_Surv
+)
+
+
+################################################################
+# 5. Quality control
+################################################################
+
+# Check invalid observations
+QC_Summary <- Patient_Surv_All %>%
+  count(Disease, QC)
+
+print(QC_Summary)
+
+
+# Inspect invalid observations
+QC_Invalid <- Patient_Surv_All %>%
+  filter(QC != "OK")
+
+print(QC_Invalid)
+
+
+# Check duplicated patients within each disease group
+QC_Duplicates <- Patient_Surv_All %>%
+  count(Disease, lopnr) %>%
+  filter(n > 1)
+
+print(QC_Duplicates)
+
+# Stop if duplicated patients require investigation
+stopifnot(nrow(QC_Duplicates) == 0)
+
+
+################################################################
+# 6. Create final clean patient survival datasets
+################################################################
+
+Total_CM_Surv <- Total_CM_Surv %>%
+  filter(QC == "OK")
+
+DCM_Surv <- DCM_Surv %>%
+  filter(QC == "OK")
+
+HCM_Surv <- HCM_Surv %>%
+  filter(QC == "OK")
+
+RCM_Surv <- RCM_Surv %>%
+  filter(QC == "OK")
+
+
+# Combine all clean datasets
+Patient_Surv_All <- bind_rows(
+  Total_CM_Surv,
+  DCM_Surv,
+  HCM_Surv,
+  RCM_Surv
+)
+
+
+################################################################
+# 7. Summary of final patient survival datasets
+################################################################
+
+Survival_Summary <- Patient_Surv_All %>%
+  group_by(Disease) %>%
+  summarise(
+    N = n(),
+    Unique_patients = n_distinct(lopnr),
+    Deaths = sum(Event == 1),
+    Censored = sum(Event == 0),
+    CV_Deaths = sum(ev_cvdo == 1, na.rm = TRUE),
+    SCD_Deaths = sum(ev_scddo == 1, na.rm = TRUE),
+    Missing_CV_Cause = sum(is.na(ev_cvdo)),
+    Missing_SCD_Cause = sum(is.na(ev_scddo)),
+    Min_Followup = min(Time_years),
+    Median_Followup = median(Time_years),
+    Max_Followup = max(Time_years),
+    .groups = "drop"
+  )
+
+print(Survival_Summary)
+
+################################################################
+# END OF PATIENT SURVIVAL DATA PREPARATION
+################################################################
