@@ -1,197 +1,199 @@
 
 ################################################################
 ################################################################
-##################### TESTING SECTION ##########################
+################ KAPLAN-MEIER SURVIVAL CURVES ##################
 ################################################################
 ################################################################
 
+library(survival)
+library(survminer)
+library(ggplot2)
+library(dplyr)
+
 
 ################################################################
-# TEST 1: Controls who died before their index date
+# 1. Plot settings
 ################################################################
 
-Controls_Death_Before_Index <- Matched_Controls_All %>%
-  ungroup() %>%
-  select(
-    Disease,
-    lopnr,
-    case,
-    FIRST_DATE,
-    Original_Death_dt = Death_dt
-  ) %>%
-  left_join(
-    Death_Data %>%
-      select(lopnr, Death_dt),
-    by = "lopnr"
-  ) %>%
-  filter(
-    !is.na(Death_dt),
-    Death_dt < FIRST_DATE
-  ) %>%
-  mutate(
-    Days_Before_Index = as.numeric(
-      FIRST_DATE - Death_dt
+Followup_Years <- 5
+Break_Years <- 1
+
+Control_Colour <- "#2166AC"
+CM_Colour <- "#B2182B"
+
+
+################################################################
+# 2. Function to create Kaplan-Meier survival plots
+################################################################
+
+Create_Survival_Plot <- function(Data, Panel_Title) {
+
+  Data <- Data %>%
+    ungroup() %>%
+    mutate(
+      Group = factor(
+        Group,
+        levels = c("Control", "CM")
+      )
     )
+
+  stopifnot(
+    !anyNA(Data$Group),
+    !anyNA(Data$Time_years),
+    !anyNA(Data$Event),
+    all(Data$Time_years >= 0),
+    all(Data$Event %in% c(0, 1)),
+    n_distinct(Data$Group) == 2
   )
 
-# Number of excluded controls
-Controls_Death_Before_Index %>%
-  count(Disease)
-
-# Inspect individual records
-View(Controls_Death_Before_Index)
-
-
-################################################################
-# TEST 2: Number of controls before and after preparation
-################################################################
-
-Control_Preparation_Summary <- Matched_Controls_All %>%
-  count(Disease, name = "Before") %>%
-  left_join(
-    Control_Surv_All %>%
-      count(Disease, name = "After"),
-    by = "Disease"
-  ) %>%
-  mutate(
-    After = coalesce(After, 0L),
-    Removed = Before - After
+  # Kaplan-Meier survival model
+  Fit <- survfit(
+    Surv(Time_years, Event) ~ Group,
+    data = Data
   )
 
-print(Control_Preparation_Summary)
+  # Create survival curve with numbers at risk
+  Plot <- ggsurvplot(
 
+    Fit,
+    data = Data,
 
-################################################################
-# TEST 3: Matching ratio
-################################################################
+    # Panel title
+    title = Panel_Title,
 
-Matching_Count_Final <- Control_Surv_All %>%
-  group_by(Disease, case) %>%
-  summarise(
-    N_Controls = n_distinct(lopnr),
-    .groups = "drop"
-  )
+    # Axis settings
+    xlab = "Years since index date",
+    ylab = "Survival probability (%)",
 
-Matching_Summary_Final <- Patient_Surv_All %>%
-  transmute(
-    Disease,
-    case = lopnr
-  ) %>%
-  distinct() %>%
-  left_join(
-    Matching_Count_Final,
-    by = c("Disease", "case")
-  ) %>%
-  mutate(
-    N_Controls = coalesce(N_Controls, 0L)
-  )
+    xlim = c(0, Followup_Years),
+    ylim = c(0, 1),
 
-Matching_Summary_Final %>%
-  count(
-    Disease,
-    N_Controls,
-    name = "N_Patients"
-  )
+    break.time.by = Break_Years,
+    break.y.by = 0.2,
 
+    surv.scale = "percent",
 
-################################################################
-# TEST 4: Patients without matched controls
-################################################################
-
-Unmatched_Patients_Final <- Matching_Summary_Final %>%
-  filter(N_Controls == 0)
-
-Unmatched_Patients_Final %>%
-  count(Disease)
-
-
-################################################################
-# TEST 5: Duplicated individuals within matched sets
-################################################################
-
-Duplicates_Final <- Surv_Final_All %>%
-  count(Disease, case, lopnr) %>%
-  filter(n > 1)
-
-print(Duplicates_Final)
-
-
-################################################################
-# TEST 6: Controls reused across multiple matched sets
-################################################################
-
-Repeated_Controls_Final <- Control_Surv_All %>%
-  group_by(Disease, lopnr) %>%
-  summarise(
-    N_Matched_Cases = n_distinct(case),
-    .groups = "drop"
-  ) %>%
-  filter(N_Matched_Cases > 1)
-
-Repeated_Controls_Final %>%
-  count(
-    Disease,
-    name = "N_Reused_Controls"
-  )
-
-
-################################################################
-# TEST 7: Invalid survival time or event
-################################################################
-
-Invalid_Survival <- Surv_Final_All %>%
-  filter(
-    is.na(Time_days) |
-    Time_days < 0 |
-    is.na(Event) |
-    !Event %in% c(0, 1)
-  )
-
-print(nrow(Invalid_Survival))
-
-View(Invalid_Survival)
-
-
-################################################################
-# TEST 8: Final population and mortality summary
-################################################################
-
-Final_Survival_Summary <- Surv_Final_All %>%
-  group_by(Disease, Group) %>%
-  summarise(
-
-    N = n(),
-
-    Unique_Individuals = n_distinct(lopnr),
-
-    N_Matched_Sets = n_distinct(case),
-
-    Deaths = sum(ev_do == 1),
-
-    CV_Deaths = sum(ev_cvdo == 1, na.rm = TRUE),
-
-    SCD_Deaths = sum(ev_scddo == 1, na.rm = TRUE),
-
-    Censored = sum(Event == 0),
-
-    Mortality_Pct = round(
-      100 * sum(Event == 1) / n(), 2
+    # Colours
+    palette = c(
+      Control_Colour,
+      CM_Colour
     ),
 
-    Median_Followup = round(
-      median(Time_years), 2
-    ),
+    # Legend
+    legend = "top",
+    legend.title = "",
+    legend.labs = c("Controls", "CM"),
 
-    Max_Followup = round(
-      max(Time_years), 2
-    ),
+    # Survival curve settings
+    size = 1,
+    conf.int = FALSE,
+    censor = FALSE,
+    pval = FALSE,
 
-    .groups = "drop"
+    # Numbers at risk
+    risk.table = TRUE,
+    risk.table.title = "Number at risk",
+    risk.table.height = 0.28,
+    risk.table.fontsize = 3.5,
+    risk.table.y.text = TRUE,
+    risk.table.y.text.col = TRUE,
+
+    # Plot appearance
+    ggtheme = theme_classic(base_size = 12),
+    tables.theme = theme_cleantable()
   )
 
-print(as.data.frame(Final_Survival_Summary))
+  # Additional formatting
+  Plot$plot <- Plot$plot +
+    theme(
+      plot.title = element_text(
+        face = "bold",
+        size = 13
+      ),
+      legend.text = element_text(size = 11),
+      axis.title = element_text(size = 11),
+      axis.text = element_text(size = 10)
+    )
+
+  return(Plot)
+}
 
 
 ################################################################
-################### END OF TESTING SECTION #####################
+# 3. Create survival curves for each disease
+################################################################
+
+Plot_Total_CM <- Create_Survival_Plot(
+  Total_CM_Surv_Final,
+  "a) All cardiomyopathy"
+)
+
+Plot_DCM <- Create_Survival_Plot(
+  DCM_Surv_Final,
+  "b) Dilated cardiomyopathy"
+)
+
+Plot_HCM <- Create_Survival_Plot(
+  HCM_Surv_Final,
+  "c) Hypertrophic cardiomyopathy"
+)
+
+Plot_RCM <- Create_Survival_Plot(
+  RCM_Surv_Final,
+  "d) Restrictive cardiomyopathy"
+)
+
+
+################################################################
+# 4. Combine four panels into one figure
+################################################################
+
+Survival_Figure <- arrange_ggsurvplots(
+
+  list(
+    Plot_Total_CM,
+    Plot_DCM,
+    Plot_HCM,
+    Plot_RCM
+  ),
+
+  print = FALSE,
+
+  ncol = 2,
+  nrow = 2,
+
+  surv.plot.height = 0.72,
+  risk.table.height = 0.28
+)
+
+print(Survival_Figure)
+
+
+################################################################
+# 5. Save final figure
+################################################################
+
+# PDF version
+ggsave(
+  filename = "CM_Survival_Curves.pdf",
+  plot = Survival_Figure,
+  width = 14,
+  height = 11,
+  units = "in"
+)
+
+# High-resolution TIFF version
+ggsave(
+  filename = "CM_Survival_Curves.tiff",
+  plot = Survival_Figure,
+  width = 14,
+  height = 11,
+  units = "in",
+  dpi = 600,
+  compression = "lzw"
+)
+
+
+################################################################
+################### END OF SURVIVAL FIGURE #####################
 ################################################################
