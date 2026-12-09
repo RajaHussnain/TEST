@@ -1,650 +1,138 @@
+# 5. Function to prepare control survival data
 
-################################################################
-################ MATCHED CONTROLS AND MORTALITY QC #############
-################################################################
+Prepare_Control_Survival <- function(Data) {
 
-library(dplyr)
-
-EOS_Date <- as.Date("2023-12-31")
-
-
-################################################################
-# 1. Prepare mortality data from current CDR
-################################################################
-
-Death_Data <- CDR %>%
-  ungroup() %>%
-  select(
-    lopnr,
-    Death_dt,
-    ev_do,
-    ev_cvdo,
-    ev_scddo
-  ) %>%
-  mutate(
-    Death_dt = as.Date(Death_dt)
-  ) %>%
-  distinct()
-
-# Check duplicated identifiers in CDR
-CDR_Duplicates <- Death_Data %>%
-  count(lopnr) %>%
-  filter(n > 1)
-
-print(CDR_Duplicates)
-
-stopifnot(nrow(CDR_Duplicates) == 0)
-
-
-################################################################
-# 2. Function to select controls for eligible CM patients
-################################################################
-
-Match_Controls <- function(Data_ctrl,
-                           Data_patient,
-                           Disease_name) {
-
-  # Identify eligible patients
-  Eligible_Cases <- Data_patient %>%
-    ungroup() %>%
-    transmute(
-      case = lopnr,
-      Case_FIRST_DATE = as.Date(FIRST_DATE)
-    )
-
-  stopifnot(!anyDuplicated(Eligible_Cases$case))
-
-  # Keep controls only if their corresponding case
-  # exists in the clean patient dataset
-  Matched_Data <- Data_ctrl %>%
-    ungroup() %>%
-    inner_join(
-      Eligible_Cases,
-      by = "case",
-      na_matches = "never"
-    ) %>%
-    mutate(
-      Disease = Disease_name
-    )
-
-  # Print matching summary
-  print(
-    data.frame(
-      Disease = Disease_name,
-      N_Patients = nrow(Eligible_Cases),
-      Original_Controls = nrow(Data_ctrl),
-      Matched_Controls = nrow(Matched_Data),
-      Removed_Controls = nrow(Data_ctrl) -
-        nrow(Matched_Data),
-      Unique_Controls = n_distinct(Matched_Data$lopnr),
-      Matched_Patients = n_distinct(Matched_Data$case)
-    )
-  )
-
-  return(Matched_Data)
-}
-
-
-################################################################
-# 3. Create matched control datasets
-################################################################
-
-Total_CM_Ctrl_Matched <- Match_Controls(
-  Total_CM1_Data_ctrl,
-  Total_CM_Surv,
-  "All CM"
-)
-
-DCM_Ctrl_Matched <- Match_Controls(
-  DCM1_Data_ctrl,
-  DCM_Surv,
-  "DCM"
-)
-
-HCM_Ctrl_Matched <- Match_Controls(
-  HCM_CM1_Data_ctrl,
-  HCM_Surv,
-  "HCM"
-)
-
-RCM_Ctrl_Matched <- Match_Controls(
-  RCM1_Data_ctrl,
-  RCM_Surv,
-  "RCM"
-)
-
-
-################################################################
-# 4. Combine matched controls for QC
-################################################################
-
-Matched_Controls_All <- bind_rows(
-  Total_CM_Ctrl_Matched,
-  DCM_Ctrl_Matched,
-  HCM_Ctrl_Matched,
-  RCM_Ctrl_Matched
-)
-
-
-################################################################
-# 5. Check matching ratio
-################################################################
-
-Matching_Count <- Matched_Controls_All %>%
-  group_by(Disease, case) %>%
-  summarise(
-    N_Controls = n_distinct(lopnr, na.rm = TRUE),
-    .groups = "drop"
-  )
-
-# Include patients without controls
-Matching_Count <- Patient_Surv_All %>%
-  ungroup() %>%
-  transmute(
-    Disease,
-    case = lopnr
-  ) %>%
-  distinct() %>%
-  left_join(
-    Matching_Count,
-    by = c("Disease", "case")
-  ) %>%
-  mutate(
-    N_Controls = coalesce(N_Controls, 0L)
-  )
-
-Matching_Summary <- Matching_Count %>%
-  count(
-    Disease,
-    N_Controls,
-    name = "N_Patients"
-  )
-
-print(Matching_Summary)
-
-
-################################################################
-# 6. Check patients without matched controls
-################################################################
-
-Unmatched_Patients <- Matching_Count %>%
-  filter(N_Controls == 0)
-
-print(
-  Unmatched_Patients %>%
-    count(Disease)
-)
-
-
-################################################################
-# 7. Check duplicated controls within matched sets
-################################################################
-
-Duplicate_Controls <- Matched_Controls_All %>%
-  count(Disease, case, lopnr) %>%
-  filter(n > 1)
-
-print(
-  Duplicate_Controls %>%
-    count(Disease)
-)
-
-
-################################################################
-# 8. Check controls reused across different matched sets
-################################################################
-
-Repeated_Controls <- Matched_Controls_All %>%
-  group_by(Disease, lopnr) %>%
-  summarise(
-    N_Matched_Cases = n_distinct(case),
-    .groups = "drop"
-  ) %>%
-  filter(N_Matched_Cases > 1)
-
-print(
-  Repeated_Controls %>%
-    count(Disease, name = "N_Reused_Controls")
-)
-
-
-################################################################
-# 9. Function to investigate mortality discrepancies
-################################################################
-
-Check_Control_Mortality <- function(Data) {
-
-  Data %>%
+  Data <- Data %>%
     ungroup() %>%
 
-    # Preserve original mortality information
-    rename(
-      Original_Death_dt = Death_dt,
-      Original_ev_Death = ev_Death,
-      Original_Time_Death = Time_Death,
-      Original_EOS = EOS_date
+    # Remove original control mortality information
+    select(
+      -Death_dt,
+      -ev_Death,
+      -Time_Death,
+      -group
     ) %>%
 
     mutate(
       FIRST_DATE = as.Date(FIRST_DATE),
-      Original_Death_dt = as.Date(Original_Death_dt),
-      Original_EOS = as.Date(Original_EOS)
+      EOS_date = as.Date(EOS_date)
     ) %>%
+    distinct()
 
-    # Add mortality information from CDR
+  # Essential checks before calculating survival
+  stopifnot(
+    !anyNA(Data$lopnr),
+    !anyNA(Data$case),
+    !anyNA(Data$FIRST_DATE),
+    !anyNA(Data$Case_FIRST_DATE),
+    all(Data$FIRST_DATE == Data$Case_FIRST_DATE),
+    all(Data$FIRST_DATE <= Study_End),
+    all(Data$lopnr != Data$case),
+    !anyDuplicated(Data[c("case", "lopnr")])
+  )
+
+  # Investigate if individual censoring dates are earlier
+  # than the common study end date
+  stopifnot(
+    !anyNA(Data$EOS_date),
+    all(Data$EOS_date >= Study_End)
+  )
+
+  Data %>%
+
+    # Join mortality information from CDR
     left_join(
-      Death_Data %>%
-        transmute(
-          lopnr,
-          CDR_Death_dt = Death_dt,
-          CDR_ev_do = ev_do,
-          CDR_ev_cvdo = ev_cvdo,
-          CDR_ev_scddo = ev_scddo,
-          Found_in_CDR = TRUE
-        ),
+      Death_Data,
       by = "lopnr",
       na_matches = "never"
     ) %>%
 
+    # Exclude controls who died before their index date
+    filter(
+      is.na(Death_dt) | Death_dt >= FIRST_DATE
+    ) %>%
+
     mutate(
 
-      Found_in_CDR = coalesce(Found_in_CDR, FALSE),
+      Group = "Control",
+      EOS_Date = Study_End,
 
-      EOS_Date = as.Date("2023-12-31"),
-
-      ##########################################################
-      # Check index dates and eligibility
-      ##########################################################
-
-      Index_QC = case_when(
-
-        is.na(lopnr) ~
-          "Missing control ID",
-
-        lopnr == case ~
-          "Control is own case",
-
-        is.na(FIRST_DATE) ~
-          "Missing index date",
-
-        FIRST_DATE != Case_FIRST_DATE ~
-          "Index date mismatch",
-
-        FIRST_DATE > EOS_Date ~
-          "Index after EOS",
-
-        TRUE ~ "OK"
+      # All-cause mortality during follow-up
+      Event = if_else(
+        !is.na(Death_dt) &
+          Death_dt <= EOS_Date,
+        1L, 0L
       ),
 
-      ##########################################################
-      # Check original censoring date
-      ##########################################################
+      # Mortality indicators
+      ev_do = Event,
 
-      EOS_QC = case_when(
-        is.na(Original_EOS) ~ "Missing original EOS",
-        Original_EOS < EOS_Date ~ "Earlier original EOS",
-        TRUE ~ "OK"
+      ev_cvdo = if_else(
+        Event == 1L,
+        as.integer(ev_cvdo),
+        0L
       ),
 
-      ##########################################################
-      # Calculate death events using original controls
-      ##########################################################
-
-      Original_Event = case_when(
-
-        is.na(FIRST_DATE) |
-          FIRST_DATE > EOS_Date ~ NA_integer_,
-
-        !is.na(Original_Death_dt) &
-          Original_Death_dt >= FIRST_DATE &
-          Original_Death_dt <= EOS_Date ~ 1L,
-
-        TRUE ~ 0L
+      ev_scddo = if_else(
+        Event == 1L,
+        as.integer(ev_scddo),
+        0L
       ),
 
-      ##########################################################
-      # Calculate death events using CDR
-      ##########################################################
-
-      CDR_Event = case_when(
-
-        is.na(FIRST_DATE) |
-          FIRST_DATE > EOS_Date ~ NA_integer_,
-
-        !is.na(CDR_Death_dt) &
-          CDR_Death_dt >= FIRST_DATE &
-          CDR_Death_dt <= EOS_Date ~ 1L,
-
-        TRUE ~ 0L
+      # End of individual follow-up
+      End_Date = if_else(
+        Event == 1L,
+        Death_dt,
+        EOS_Date
       ),
 
-      ##########################################################
-      # Compare original recorded event with death date
-      ##########################################################
-
-      Recorded_Original_Event = case_when(
-        toupper(trimws(as.character(
-          Original_ev_Death
-        ))) %in% c("YES", "1", "TRUE") ~ 1L,
-
-        toupper(trimws(as.character(
-          Original_ev_Death
-        ))) %in% c("NO", "0", "FALSE") ~ 0L,
-
-        TRUE ~ NA_integer_
+      # Survival time
+      Time_days = as.numeric(
+        End_Date - FIRST_DATE
       ),
 
-      Original_Event_QC = case_when(
+      Time_years = Time_days / 365.25,
 
-        is.na(Recorded_Original_Event) ~
-          "Missing or unknown event indicator",
+      QC = "OK"
 
-        is.na(Original_Event) ~
-          "Cannot calculate event",
+    ) %>%
 
-        Recorded_Original_Event != Original_Event ~
-          "Original event and calculated event differ",
-
-        TRUE ~ "OK"
-      ),
-
-      ##########################################################
-      # Compare mortality dates
-      ##########################################################
-
-      Date_Difference = as.numeric(
-        CDR_Death_dt - Original_Death_dt
-      ),
-
-      ##########################################################
-      # Classify discrepancies
-      ##########################################################
-
-      Discrepancy_Type = case_when(
-
-        is.na(FIRST_DATE) |
-          FIRST_DATE > EOS_Date ~
-          "Cannot assess mortality",
-
-        !is.na(CDR_Death_dt) &
-          CDR_Death_dt < FIRST_DATE ~
-          "CDR death before index",
-
-        !is.na(Original_Death_dt) &
-          Original_Death_dt < FIRST_DATE ~
-          "Original death before index",
-
-        Original_Event == 0 &
-          CDR_Event == 1 ~
-          "Death in CDR only",
-
-        Original_Event == 1 &
-          CDR_Event == 0 ~
-          "Death in original controls only",
-
-        Original_Event == 1 &
-          CDR_Event == 1 &
-          Original_Death_dt != CDR_Death_dt ~
-          "Different death dates",
-
-        TRUE ~ "No discrepancy"
-      ),
-
-      ##########################################################
-      # Calculate follow-up using original mortality
-      ##########################################################
-
-      Original_End_Date = case_when(
-
-        is.na(Original_Event) ~ as.Date(NA),
-
-        Original_Event == 1L ~ Original_Death_dt,
-
-        TRUE ~ EOS_Date
-      ),
-
-      Original_Time_days = as.numeric(
-        Original_End_Date - FIRST_DATE
-      ),
-
-      ##########################################################
-      # Calculate follow-up using CDR mortality
-      ##########################################################
-
-      CDR_End_Date = case_when(
-
-        is.na(CDR_Event) ~ as.Date(NA),
-
-        CDR_Event == 1L ~ CDR_Death_dt,
-
-        TRUE ~ EOS_Date
-      ),
-
-      CDR_Time_days = as.numeric(
-        CDR_End_Date - FIRST_DATE
-      ),
-
-      ##########################################################
-      # Difference in recalculated follow-up
-      ##########################################################
-
-      Time_Difference = CDR_Time_days -
-        Original_Time_days
-
+    # Remove redundant date variables
+    select(
+      -EOS_date,
+      -Case_FIRST_DATE
     )
 }
 
 
 ################################################################
-# 10. Run mortality QC for all four disease groups
+# 6. Create control survival datasets
 ################################################################
 
-Total_CM_Ctrl_QC <- Check_Control_Mortality(
+Total_CM_Ctrl_Surv <- Prepare_Control_Survival(
   Total_CM_Ctrl_Matched
 )
 
-DCM_Ctrl_QC <- Check_Control_Mortality(
+DCM_Ctrl_Surv <- Prepare_Control_Survival(
   DCM_Ctrl_Matched
 )
 
-HCM_Ctrl_QC <- Check_Control_Mortality(
+HCM_Ctrl_Surv <- Prepare_Control_Survival(
   HCM_Ctrl_Matched
 )
 
-RCM_Ctrl_QC <- Check_Control_Mortality(
+RCM_Ctrl_Surv <- Prepare_Control_Survival(
   RCM_Ctrl_Matched
 )
 
 
 ################################################################
-# 11. Combine all mortality QC datasets
+# 7. Combine all prepared control datasets
 ################################################################
 
-Control_QC_All <- bind_rows(
-  Total_CM_Ctrl_QC,
-  DCM_Ctrl_QC,
-  HCM_Ctrl_QC,
-  RCM_Ctrl_QC
+Control_Surv_All <- bind_rows(
+  Total_CM_Ctrl_Surv,
+  DCM_Ctrl_Surv,
+  HCM_Ctrl_Surv,
+  RCM_Ctrl_Surv
 )
-
-
-################################################################
-# 12. Summary of mortality discrepancies
-################################################################
-
-Mortality_QC_Summary <- Control_QC_All %>%
-  count(
-    Disease,
-    Discrepancy_Type
-  )
-
-print(as.data.frame(Mortality_QC_Summary))
-
-
-################################################################
-# 13. Summary of index date discrepancies
-################################################################
-
-Index_QC_Summary <- Control_QC_All %>%
-  count(
-    Disease,
-    Index_QC
-  )
-
-print(as.data.frame(Index_QC_Summary))
-
-
-################################################################
-# 14. Summary of censoring date discrepancies
-################################################################
-
-EOS_QC_Summary <- Control_QC_All %>%
-  count(
-    Disease,
-    EOS_QC
-  )
-
-print(as.data.frame(EOS_QC_Summary))
-
-
-################################################################
-# 15. Check original mortality event indicator
-################################################################
-
-Original_Event_QC_Summary <- Control_QC_All %>%
-  count(
-    Disease,
-    Original_Event_QC
-  )
-
-print(as.data.frame(Original_Event_QC_Summary))
-
-
-################################################################
-# 16. Extract all problematic controls
-################################################################
-
-Control_Inconsistencies <- Control_QC_All %>%
-  filter(
-    Discrepancy_Type != "No discrepancy" |
-    Index_QC != "OK" |
-    EOS_QC != "OK" |
-    Original_Event_QC != "OK"
-  ) %>%
-  select(
-    Disease,
-    lopnr,
-    case,
-    FIRST_DATE,
-    Case_FIRST_DATE,
-    Original_EOS,
-    EOS_Date,
-
-    Original_Death_dt,
-    CDR_Death_dt,
-    Date_Difference,
-
-    Original_ev_Death,
-    Original_Event,
-    CDR_Event,
-    Found_in_CDR,
-
-    Original_Time_Death,
-    Original_Time_days,
-    CDR_Time_days,
-    Time_Difference,
-
-    Index_QC,
-    EOS_QC,
-    Original_Event_QC,
-    Discrepancy_Type
-  ) %>%
-  arrange(
-    Disease,
-    Discrepancy_Type,
-    lopnr
-  )
-
-View(Control_Inconsistencies)
-
-
-################################################################
-# 17. Separate datasets for each mortality issue
-################################################################
-
-Death_Original_Only <- Control_Inconsistencies %>%
-  filter(
-    Discrepancy_Type ==
-      "Death in original controls only"
-  )
-
-Death_CDR_Only <- Control_Inconsistencies %>%
-  filter(
-    Discrepancy_Type ==
-      "Death in CDR only"
-  )
-
-Death_Before_Index <- Control_Inconsistencies %>%
-  filter(
-    Discrepancy_Type %in% c(
-      "CDR death before index",
-      "Original death before index"
-    )
-  )
-
-Death_Date_Mismatch <- Control_Inconsistencies %>%
-  filter(
-    Discrepancy_Type ==
-      "Different death dates"
-  )
-
-
-################################################################
-# 18. Investigate discrepancies by death year
-################################################################
-
-Death_Year_QC <- Control_Inconsistencies %>%
-  filter(
-    Discrepancy_Type != "No discrepancy"
-  ) %>%
-  mutate(
-    Original_Death_Year = format(
-      Original_Death_dt, "%Y"
-    ),
-    CDR_Death_Year = format(
-      CDR_Death_dt, "%Y"
-    )
-  ) %>%
-  count(
-    Disease,
-    Discrepancy_Type,
-    Original_Death_Year,
-    CDR_Death_Year
-  )
-
-print(as.data.frame(Death_Year_QC))
-
-
-################################################################
-# 19. Inspect original control records with discrepancies
-################################################################
-
-Problem_IDs <- unique(Control_Inconsistencies$lopnr)
-
-Check_Original_Controls <- Matched_Controls_All %>%
-  filter(lopnr %in% Problem_IDs) %>%
-  arrange(Disease, lopnr, case)
-
-Check_CDR <- CDR %>%
-  ungroup() %>%
-  filter(lopnr %in% Problem_IDs) %>%
-  arrange(lopnr)
-
-View(Check_Original_Controls)
-
-View(Check_CDR)
-
-
-################################################################
-# END OF MATCHING AND MORTALITY QUALITY CONTROL
-################################################################
