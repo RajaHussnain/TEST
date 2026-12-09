@@ -1,45 +1,408 @@
 
 ################################################################
-##################### TESTING SECTION ##########################
+################################################################
+############ RESTRICTED MEAN SURVIVAL TIME (RMST) ##############
+################################################################
 ################################################################
 
-# Check individual plots
-
-print(Plot_Total_CM)
-print(Plot_DCM)
-print(Plot_HCM)
-print(Plot_RCM)
-
-
-# Check five-year follow-up availability
-
-Surv_Final_All %>%
-  group_by(Disease, Group) %>%
-  summarise(
-    N = n(),
-    Unique_Individuals = n_distinct(lopnr),
-    Deaths = sum(Event == 1),
-    Max_Followup = max(Time_years),
-    N_At_Risk_5_Years = sum(Time_years >= 5),
-    .groups = "drop"
-  ) %>%
-  as.data.frame() %>%
-  print()
-
-
-# Check actual survival estimates and numbers at risk
-
-Fit_Test <- survfit(
-  Surv(Time_years, Event) ~ Group,
-  data = Total_CM_Surv_Final
-)
-
-summary(
-  Fit_Test,
-  times = seq(0, 5, 1)
-)
+library(survival)
+library(dplyr)
 
 
 ################################################################
-################### END OF TESTING SECTION #####################
+# 1. Analysis settings
+################################################################
+
+Tau <- 5
+
+N_Bootstrap <- 1000
+
+set.seed(12345)
+
+
+################################################################
+# 2. Function to calculate RMST for one population
+################################################################
+
+Calculate_RMST <- function(Data, Tau = 5,
+                           Weight = rep(1, nrow(Data))) {
+
+  # Keep observations included in the sample
+  Data$Weight <- Weight
+
+  Data <- Data[Data$Weight > 0, , drop = FALSE]
+
+  # Check availability of five-year follow-up
+  if (nrow(Data) == 0 ||
+      max(Data$Time_years) < Tau) {
+
+    return(NA_real_)
+  }
+
+  # Kaplan-Meier survival model
+  Fit <- survfit(
+    Surv(Time_years, Event) ~ 1,
+    data = Data,
+    weights = Weight,
+    se.fit = FALSE
+  )
+
+  # Survival curve before restriction time
+  Keep <- Fit$time < Tau
+
+  # Integration of the Kaplan-Meier survival curve
+  Times <- c(
+    0,
+    Fit$time[Keep],
+    Tau
+  )
+
+  Survival <- c(
+    1,
+    Fit$surv[Keep]
+  )
+
+  RMST <- sum(
+    diff(Times) * Survival
+  )
+
+  return(RMST)
+}
+
+
+################################################################
+# 3. Function to compare CM patients and matched controls
+################################################################
+
+Compare_RMST <- function(Data,
+                         Disease_name,
+                         Tau = 5,
+                         N_Bootstrap = 1000) {
+
+  Data <- Data %>%
+    ungroup() %>%
+    select(
+      lopnr,
+      case,
+      Group,
+      Time_years,
+      Event
+    ) %>%
+    as.data.frame()
+
+  # Essential integrity checks
+  stopifnot(
+    !anyNA(Data),
+    all(Data$Time_years >= 0),
+    all(is.finite(Data$Time_years)),
+    all(Data$Event %in% c(0, 1)),
+    all(Data$Group %in% c("CM", "Control")),
+    !anyDuplicated(Data[c("case", "lopnr")])
+  )
+
+  # Separate patients and controls
+  Data_CM <- Data %>%
+    filter(Group == "CM")
+
+  Data_Control <- Data %>%
+    filter(Group == "Control")
+
+  # Verify matched sets
+  stopifnot(
+    nrow(Data_CM) > 0,
+    nrow(Data_Control) > 0,
+    !anyDuplicated(Data_CM$case),
+    setequal(Data_CM$case, Data_Control$case)
+  )
+
+  ################################################################
+  # Calculate RMST for patients and controls
+  ################################################################
+
+  RMST_CM <- Calculate_RMST(
+    Data_CM,
+    Tau = Tau
+  )
+
+  RMST_Control <- Calculate_RMST(
+    Data_Control,
+    Tau = Tau
+  )
+
+  # Difference in restricted mean survival time
+  RMST_Difference <- RMST_CM - RMST_Control
+
+
+  ################################################################
+  # Identify individuals appearing in multiple matched sets
+  ################################################################
+
+  Reused_Individuals <- Data %>%
+    group_by(lopnr) %>%
+    summarise(
+      N_Sets = n_distinct(case),
+      .groups = "drop"
+    ) %>%
+    filter(N_Sets > 1)
+
+  N_Reused <- nrow(Reused_Individuals)
+
+
+  ################################################################
+  # Calculate 95% confidence interval
+  # Bootstrap entire matched sets
+  ################################################################
+
+  Lower_CI <- NA_real_
+  Upper_CI <- NA_real_
+
+  CI_Method <- "Not estimated"
+
+  N_Valid_Bootstrap <- 0L
+
+  if (is.na(RMST_Difference)) {
+
+    CI_Method <- "Insufficient five-year follow-up"
+
+  } else if (N_Reused > 0) {
+
+    CI_Method <- "Repeated individuals - further analysis required"
+
+  } else if (N_Bootstrap > 0) {
+
+    # Identify matched sets
+    Case_IDs <- unique(Data$case)
+
+    N_Cases <- length(Case_IDs)
+
+    stopifnot(N_Cases > 1)
+
+    # Map each observation to its matched set
+    CM_Index <- match(
+      Data_CM$case,
+      Case_IDs
+    )
+
+    Control_Index <- match(
+      Data_Control$case,
+      Case_IDs
+    )
+
+    # Bootstrap RMST difference
+    Bootstrap_Differences <- replicate(
+      N_Bootstrap,
+      {
+
+        # Sample entire matched sets with replacement
+        Sampled_Sets <- sample.int(
+          N_Cases,
+          size = N_Cases,
+          replace = TRUE
+        )
+
+        Set_Weights <- tabulate(
+          Sampled_Sets,
+          nbins = N_Cases
+        )
+
+        # RMST for patients in bootstrap sample
+        Boot_CM <- Calculate_RMST(
+          Data_CM,
+          Tau = Tau,
+          Weight = Set_Weights[CM_Index]
+        )
+
+        # RMST for controls in bootstrap sample
+        Boot_Control <- Calculate_RMST(
+          Data_Control,
+          Tau = Tau,
+          Weight = Set_Weights[Control_Index]
+        )
+
+        Boot_CM - Boot_Control
+      }
+    )
+
+    N_Valid_Bootstrap <- sum(
+      is.finite(Bootstrap_Differences)
+    )
+
+    # Calculate percentile confidence interval
+    if (N_Valid_Bootstrap == N_Bootstrap) {
+
+      CI <- quantile(
+        Bootstrap_Differences,
+        probs = c(0.025, 0.975)
+      )
+
+      Lower_CI <- as.numeric(CI[1])
+
+      Upper_CI <- as.numeric(CI[2])
+
+      CI_Method <- "Matched-set bootstrap"
+
+    } else {
+
+      CI_Method <- "Insufficient bootstrap follow-up"
+    }
+  }
+
+
+  ################################################################
+  # Return results
+  ################################################################
+
+  data.frame(
+
+    Disease = Disease_name,
+
+    Tau = Tau,
+
+    N_CM = nrow(Data_CM),
+
+    N_Control = nrow(Data_Control),
+
+    N_Unique_Control = n_distinct(Data_Control$lopnr),
+
+    RMST_CM = RMST_CM,
+
+    RMST_Control = RMST_Control,
+
+    RMST_Difference = RMST_Difference,
+
+    Lower_95CI = Lower_CI,
+
+    Upper_95CI = Upper_CI,
+
+    Difference_Months = RMST_Difference * 12,
+
+    Lower_95CI_Months = Lower_CI * 12,
+
+    Upper_95CI_Months = Upper_CI * 12,
+
+    N_Reused = N_Reused,
+
+    N_Valid_Bootstrap = N_Valid_Bootstrap,
+
+    CI_Method = CI_Method
+  )
+}
+
+
+################################################################
+# 4. Calculate RMST for each cardiomyopathy group
+################################################################
+
+RMST_Total_CM <- Compare_RMST(
+  Total_CM_Surv_Final,
+  "All CM",
+  Tau,
+  N_Bootstrap
+)
+
+RMST_DCM <- Compare_RMST(
+  DCM_Surv_Final,
+  "DCM",
+  Tau,
+  N_Bootstrap
+)
+
+RMST_HCM <- Compare_RMST(
+  HCM_Surv_Final,
+  "HCM",
+  Tau,
+  N_Bootstrap
+)
+
+RMST_RCM <- Compare_RMST(
+  RCM_Surv_Final,
+  "RCM",
+  Tau,
+  N_Bootstrap
+)
+
+
+################################################################
+# 5. Combine RMST results
+################################################################
+
+RMST_Results <- bind_rows(
+  RMST_Total_CM,
+  RMST_DCM,
+  RMST_HCM,
+  RMST_RCM
+)
+
+print(as.data.frame(RMST_Results))
+
+
+################################################################
+# 6. Create final RMST table for reporting
+################################################################
+
+RMST_Table <- RMST_Results %>%
+  transmute(
+
+    Cardiomyopathy = Disease,
+
+    N_CM,
+
+    N_Control,
+
+    RMST_CM_Years = round(
+      RMST_CM, 2
+    ),
+
+    RMST_Control_Years = round(
+      RMST_Control, 2
+    ),
+
+    Difference_Years = round(
+      RMST_Difference, 2
+    ),
+
+    CI_95_Years = if_else(
+      is.na(Lower_95CI) | is.na(Upper_95CI),
+      "Not estimated",
+      sprintf(
+        "%.2f to %.2f",
+        Lower_95CI,
+        Upper_95CI
+      )
+    ),
+
+    Difference_Months = round(
+      Difference_Months, 2
+    ),
+
+    CI_95_Months = if_else(
+      is.na(Lower_95CI_Months) |
+        is.na(Upper_95CI_Months),
+      "Not estimated",
+      sprintf(
+        "%.2f to %.2f",
+        Lower_95CI_Months,
+        Upper_95CI_Months
+      )
+    )
+  )
+
+print(as.data.frame(RMST_Table))
+
+View(RMST_Table)
+
+
+################################################################
+# 7. Export final RMST table
+################################################################
+
+write.csv(
+  RMST_Table,
+  "CM_RMST_5_Years_Table.csv",
+  row.names = FALSE
+)
+
+
+################################################################
+#################### END OF RMST ANALYSIS ######################
 ################################################################
