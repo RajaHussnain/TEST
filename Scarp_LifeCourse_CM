@@ -1,199 +1,45 @@
 
 ################################################################
-################################################################
-################ KAPLAN-MEIER SURVIVAL CURVES ##################
-################################################################
+##################### TESTING SECTION ##########################
 ################################################################
 
-library(survival)
-library(survminer)
-library(ggplot2)
-library(dplyr)
+# Check individual plots
+
+print(Plot_Total_CM)
+print(Plot_DCM)
+print(Plot_HCM)
+print(Plot_RCM)
 
 
-################################################################
-# 1. Plot settings
-################################################################
+# Check five-year follow-up availability
 
-Followup_Years <- 5
-Break_Years <- 1
-
-Control_Colour <- "#2166AC"
-CM_Colour <- "#B2182B"
-
-
-################################################################
-# 2. Function to create Kaplan-Meier survival plots
-################################################################
-
-Create_Survival_Plot <- function(Data, Panel_Title) {
-
-  Data <- Data %>%
-    ungroup() %>%
-    mutate(
-      Group = factor(
-        Group,
-        levels = c("Control", "CM")
-      )
-    )
-
-  stopifnot(
-    !anyNA(Data$Group),
-    !anyNA(Data$Time_years),
-    !anyNA(Data$Event),
-    all(Data$Time_years >= 0),
-    all(Data$Event %in% c(0, 1)),
-    n_distinct(Data$Group) == 2
-  )
-
-  # Kaplan-Meier survival model
-  Fit <- survfit(
-    Surv(Time_years, Event) ~ Group,
-    data = Data
-  )
-
-  # Create survival curve with numbers at risk
-  Plot <- ggsurvplot(
-
-    Fit,
-    data = Data,
-
-    # Panel title
-    title = Panel_Title,
-
-    # Axis settings
-    xlab = "Years since index date",
-    ylab = "Survival probability (%)",
-
-    xlim = c(0, Followup_Years),
-    ylim = c(0, 1),
-
-    break.time.by = Break_Years,
-    break.y.by = 0.2,
-
-    surv.scale = "percent",
-
-    # Colours
-    palette = c(
-      Control_Colour,
-      CM_Colour
-    ),
-
-    # Legend
-    legend = "top",
-    legend.title = "",
-    legend.labs = c("Controls", "CM"),
-
-    # Survival curve settings
-    size = 1,
-    conf.int = FALSE,
-    censor = FALSE,
-    pval = FALSE,
-
-    # Numbers at risk
-    risk.table = TRUE,
-    risk.table.title = "Number at risk",
-    risk.table.height = 0.28,
-    risk.table.fontsize = 3.5,
-    risk.table.y.text = TRUE,
-    risk.table.y.text.col = TRUE,
-
-    # Plot appearance
-    ggtheme = theme_classic(base_size = 12),
-    tables.theme = theme_cleantable()
-  )
-
-  # Additional formatting
-  Plot$plot <- Plot$plot +
-    theme(
-      plot.title = element_text(
-        face = "bold",
-        size = 13
-      ),
-      legend.text = element_text(size = 11),
-      axis.title = element_text(size = 11),
-      axis.text = element_text(size = 10)
-    )
-
-  return(Plot)
-}
+Surv_Final_All %>%
+  group_by(Disease, Group) %>%
+  summarise(
+    N = n(),
+    Unique_Individuals = n_distinct(lopnr),
+    Deaths = sum(Event == 1),
+    Max_Followup = max(Time_years),
+    N_At_Risk_5_Years = sum(Time_years >= 5),
+    .groups = "drop"
+  ) %>%
+  as.data.frame() %>%
+  print()
 
 
-################################################################
-# 3. Create survival curves for each disease
-################################################################
+# Check actual survival estimates and numbers at risk
 
-Plot_Total_CM <- Create_Survival_Plot(
-  Total_CM_Surv_Final,
-  "a) All cardiomyopathy"
+Fit_Test <- survfit(
+  Surv(Time_years, Event) ~ Group,
+  data = Total_CM_Surv_Final
 )
 
-Plot_DCM <- Create_Survival_Plot(
-  DCM_Surv_Final,
-  "b) Dilated cardiomyopathy"
-)
-
-Plot_HCM <- Create_Survival_Plot(
-  HCM_Surv_Final,
-  "c) Hypertrophic cardiomyopathy"
-)
-
-Plot_RCM <- Create_Survival_Plot(
-  RCM_Surv_Final,
-  "d) Restrictive cardiomyopathy"
+summary(
+  Fit_Test,
+  times = seq(0, 5, 1)
 )
 
 
 ################################################################
-# 4. Combine four panels into one figure
-################################################################
-
-Survival_Figure <- arrange_ggsurvplots(
-
-  list(
-    Plot_Total_CM,
-    Plot_DCM,
-    Plot_HCM,
-    Plot_RCM
-  ),
-
-  print = FALSE,
-
-  ncol = 2,
-  nrow = 2,
-
-  surv.plot.height = 0.72,
-  risk.table.height = 0.28
-)
-
-print(Survival_Figure)
-
-
-################################################################
-# 5. Save final figure
-################################################################
-
-# PDF version
-ggsave(
-  filename = "CM_Survival_Curves.pdf",
-  plot = Survival_Figure,
-  width = 14,
-  height = 11,
-  units = "in"
-)
-
-# High-resolution TIFF version
-ggsave(
-  filename = "CM_Survival_Curves.tiff",
-  plot = Survival_Figure,
-  width = 14,
-  height = 11,
-  units = "in",
-  dpi = 600,
-  compression = "lzw"
-)
-
-
-################################################################
-################### END OF SURVIVAL FIGURE #####################
+################### END OF TESTING SECTION #####################
 ################################################################
