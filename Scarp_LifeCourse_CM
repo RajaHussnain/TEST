@@ -1,138 +1,78 @@
-# 5. Function to prepare control survival data
 
-Prepare_Control_Survival <- function(Data) {
+################################################################
+############ COMBINE PATIENTS AND MATCHED CONTROLS #############
+################################################################
 
-  Data <- Data %>%
+# 8. Function to combine patients and controls
+
+Combine_Survival_Data <- function(Data_patient,
+                                  Data_control) {
+
+  Data_patient <- Data_patient %>%
     ungroup() %>%
 
-    # Remove original control mortality information
-    select(
-      -Death_dt,
-      -ev_Death,
-      -Time_Death,
-      -group
-    ) %>%
+    # Retain patients with at least one eligible control
+    filter(lopnr %in% Data_control$case) %>%
 
     mutate(
-      FIRST_DATE = as.Date(FIRST_DATE),
-      EOS_date = as.Date(EOS_date)
-    ) %>%
-    distinct()
-
-  # Essential checks before calculating survival
-  stopifnot(
-    !anyNA(Data$lopnr),
-    !anyNA(Data$case),
-    !anyNA(Data$FIRST_DATE),
-    !anyNA(Data$Case_FIRST_DATE),
-    all(Data$FIRST_DATE == Data$Case_FIRST_DATE),
-    all(Data$FIRST_DATE <= Study_End),
-    all(Data$lopnr != Data$case),
-    !anyDuplicated(Data[c("case", "lopnr")])
-  )
-
-  # Investigate if individual censoring dates are earlier
-  # than the common study end date
-  stopifnot(
-    !anyNA(Data$EOS_date),
-    all(Data$EOS_date >= Study_End)
-  )
-
-  Data %>%
-
-    # Join mortality information from CDR
-    left_join(
-      Death_Data,
-      by = "lopnr",
-      na_matches = "never"
-    ) %>%
-
-    # Exclude controls who died before their index date
-    filter(
-      is.na(Death_dt) | Death_dt >= FIRST_DATE
-    ) %>%
-
-    mutate(
-
-      Group = "Control",
-      EOS_Date = Study_End,
-
-      # All-cause mortality during follow-up
-      Event = if_else(
-        !is.na(Death_dt) &
-          Death_dt <= EOS_Date,
-        1L, 0L
-      ),
-
-      # Mortality indicators
-      ev_do = Event,
-
-      ev_cvdo = if_else(
-        Event == 1L,
-        as.integer(ev_cvdo),
-        0L
-      ),
-
-      ev_scddo = if_else(
-        Event == 1L,
-        as.integer(ev_scddo),
-        0L
-      ),
-
-      # End of individual follow-up
-      End_Date = if_else(
-        Event == 1L,
-        Death_dt,
-        EOS_Date
-      ),
-
-      # Survival time
-      Time_days = as.numeric(
-        End_Date - FIRST_DATE
-      ),
-
-      Time_years = Time_days / 365.25,
-
-      QC = "OK"
-
-    ) %>%
-
-    # Remove redundant date variables
-    select(
-      -EOS_date,
-      -Case_FIRST_DATE
+      case = lopnr,
+      Group = "CM"
     )
+
+  bind_rows(
+    Data_patient,
+    Data_control
+  ) %>%
+    mutate(
+      Group = factor(
+        Group,
+        levels = c("Control", "CM")
+      )
+    ) %>%
+    arrange(case, Group, lopnr)
 }
 
 
 ################################################################
-# 6. Create control survival datasets
+# 9. Create final survival datasets
 ################################################################
 
-Total_CM_Ctrl_Surv <- Prepare_Control_Survival(
-  Total_CM_Ctrl_Matched
+# Panel A: All cardiomyopathy
+
+Total_CM_Surv_Final <- Combine_Survival_Data(
+  Total_CM_Surv,
+  Total_CM_Ctrl_Surv
 )
 
-DCM_Ctrl_Surv <- Prepare_Control_Survival(
-  DCM_Ctrl_Matched
+# Panel B: Dilated cardiomyopathy
+
+DCM_Surv_Final <- Combine_Survival_Data(
+  DCM_Surv,
+  DCM_Ctrl_Surv
 )
 
-HCM_Ctrl_Surv <- Prepare_Control_Survival(
-  HCM_Ctrl_Matched
+# Panel C: Hypertrophic cardiomyopathy
+
+HCM_Surv_Final <- Combine_Survival_Data(
+  HCM_Surv,
+  HCM_Ctrl_Surv
 )
 
-RCM_Ctrl_Surv <- Prepare_Control_Survival(
-  RCM_Ctrl_Matched
-)
+# Panel D: Restrictive cardiomyopathy
 
-
-################################################################
-# 7. Combine all prepared control datasets
-################################################################
-
-Control_Surv_All <- bind_rows(
-  Total_CM_Ctrl_Surv,
-  DCM_Ctrl_Surv,
-  HCM_Ctrl_Surv,
+RCM_Surv_Final <- Combine_Survival_Data(
+  RCM_Surv,
   RCM_Ctrl_Surv
+)
+
+
+################################################################
+# 10. Combine all final datasets
+################################################################
+
+Surv_Final_All <- bind_rows(
+  Total_CM_Surv_Final,
+  DCM_Surv_Final,
+  HCM_Surv_Final,
+  RCM_Surv_Final
 )
