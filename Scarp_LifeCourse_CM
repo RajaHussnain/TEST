@@ -1,78 +1,197 @@
 
 ################################################################
-############ COMBINE PATIENTS AND MATCHED CONTROLS #############
+################################################################
+##################### TESTING SECTION ##########################
+################################################################
 ################################################################
 
-# 8. Function to combine patients and controls
 
-Combine_Survival_Data <- function(Data_patient,
-                                  Data_control) {
+################################################################
+# TEST 1: Controls who died before their index date
+################################################################
 
-  Data_patient <- Data_patient %>%
-    ungroup() %>%
-
-    # Retain patients with at least one eligible control
-    filter(lopnr %in% Data_control$case) %>%
-
-    mutate(
-      case = lopnr,
-      Group = "CM"
-    )
-
-  bind_rows(
-    Data_patient,
-    Data_control
+Controls_Death_Before_Index <- Matched_Controls_All %>%
+  ungroup() %>%
+  select(
+    Disease,
+    lopnr,
+    case,
+    FIRST_DATE,
+    Original_Death_dt = Death_dt
   ) %>%
-    mutate(
-      Group = factor(
-        Group,
-        levels = c("Control", "CM")
-      )
-    ) %>%
-    arrange(case, Group, lopnr)
-}
+  left_join(
+    Death_Data %>%
+      select(lopnr, Death_dt),
+    by = "lopnr"
+  ) %>%
+  filter(
+    !is.na(Death_dt),
+    Death_dt < FIRST_DATE
+  ) %>%
+  mutate(
+    Days_Before_Index = as.numeric(
+      FIRST_DATE - Death_dt
+    )
+  )
+
+# Number of excluded controls
+Controls_Death_Before_Index %>%
+  count(Disease)
+
+# Inspect individual records
+View(Controls_Death_Before_Index)
 
 
 ################################################################
-# 9. Create final survival datasets
+# TEST 2: Number of controls before and after preparation
 ################################################################
 
-# Panel A: All cardiomyopathy
+Control_Preparation_Summary <- Matched_Controls_All %>%
+  count(Disease, name = "Before") %>%
+  left_join(
+    Control_Surv_All %>%
+      count(Disease, name = "After"),
+    by = "Disease"
+  ) %>%
+  mutate(
+    After = coalesce(After, 0L),
+    Removed = Before - After
+  )
 
-Total_CM_Surv_Final <- Combine_Survival_Data(
-  Total_CM_Surv,
-  Total_CM_Ctrl_Surv
-)
-
-# Panel B: Dilated cardiomyopathy
-
-DCM_Surv_Final <- Combine_Survival_Data(
-  DCM_Surv,
-  DCM_Ctrl_Surv
-)
-
-# Panel C: Hypertrophic cardiomyopathy
-
-HCM_Surv_Final <- Combine_Survival_Data(
-  HCM_Surv,
-  HCM_Ctrl_Surv
-)
-
-# Panel D: Restrictive cardiomyopathy
-
-RCM_Surv_Final <- Combine_Survival_Data(
-  RCM_Surv,
-  RCM_Ctrl_Surv
-)
+print(Control_Preparation_Summary)
 
 
 ################################################################
-# 10. Combine all final datasets
+# TEST 3: Matching ratio
 ################################################################
 
-Surv_Final_All <- bind_rows(
-  Total_CM_Surv_Final,
-  DCM_Surv_Final,
-  HCM_Surv_Final,
-  RCM_Surv_Final
-)
+Matching_Count_Final <- Control_Surv_All %>%
+  group_by(Disease, case) %>%
+  summarise(
+    N_Controls = n_distinct(lopnr),
+    .groups = "drop"
+  )
+
+Matching_Summary_Final <- Patient_Surv_All %>%
+  transmute(
+    Disease,
+    case = lopnr
+  ) %>%
+  distinct() %>%
+  left_join(
+    Matching_Count_Final,
+    by = c("Disease", "case")
+  ) %>%
+  mutate(
+    N_Controls = coalesce(N_Controls, 0L)
+  )
+
+Matching_Summary_Final %>%
+  count(
+    Disease,
+    N_Controls,
+    name = "N_Patients"
+  )
+
+
+################################################################
+# TEST 4: Patients without matched controls
+################################################################
+
+Unmatched_Patients_Final <- Matching_Summary_Final %>%
+  filter(N_Controls == 0)
+
+Unmatched_Patients_Final %>%
+  count(Disease)
+
+
+################################################################
+# TEST 5: Duplicated individuals within matched sets
+################################################################
+
+Duplicates_Final <- Surv_Final_All %>%
+  count(Disease, case, lopnr) %>%
+  filter(n > 1)
+
+print(Duplicates_Final)
+
+
+################################################################
+# TEST 6: Controls reused across multiple matched sets
+################################################################
+
+Repeated_Controls_Final <- Control_Surv_All %>%
+  group_by(Disease, lopnr) %>%
+  summarise(
+    N_Matched_Cases = n_distinct(case),
+    .groups = "drop"
+  ) %>%
+  filter(N_Matched_Cases > 1)
+
+Repeated_Controls_Final %>%
+  count(
+    Disease,
+    name = "N_Reused_Controls"
+  )
+
+
+################################################################
+# TEST 7: Invalid survival time or event
+################################################################
+
+Invalid_Survival <- Surv_Final_All %>%
+  filter(
+    is.na(Time_days) |
+    Time_days < 0 |
+    is.na(Event) |
+    !Event %in% c(0, 1)
+  )
+
+print(nrow(Invalid_Survival))
+
+View(Invalid_Survival)
+
+
+################################################################
+# TEST 8: Final population and mortality summary
+################################################################
+
+Final_Survival_Summary <- Surv_Final_All %>%
+  group_by(Disease, Group) %>%
+  summarise(
+
+    N = n(),
+
+    Unique_Individuals = n_distinct(lopnr),
+
+    N_Matched_Sets = n_distinct(case),
+
+    Deaths = sum(ev_do == 1),
+
+    CV_Deaths = sum(ev_cvdo == 1, na.rm = TRUE),
+
+    SCD_Deaths = sum(ev_scddo == 1, na.rm = TRUE),
+
+    Censored = sum(Event == 0),
+
+    Mortality_Pct = round(
+      100 * sum(Event == 1) / n(), 2
+    ),
+
+    Median_Followup = round(
+      median(Time_years), 2
+    ),
+
+    Max_Followup = round(
+      max(Time_years), 2
+    ),
+
+    .groups = "drop"
+  )
+
+print(as.data.frame(Final_Survival_Summary))
+
+
+################################################################
+################### END OF TESTING SECTION #####################
+################################################################
