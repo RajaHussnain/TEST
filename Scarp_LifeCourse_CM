@@ -1,87 +1,245 @@
 
 ################################################################
-################## EXPORT RMST TABLE TO WORD ##################
 ################################################################
-
-# Install packages if needed
-# install.packages(c("officer", "flextable"))
+################ PREPARE ADDITIONAL OUTCOMES ##################
+################################################################
+################################################################
 
 library(dplyr)
-library(officer)
-library(flextable)
+library(survival)
 
 
-# Prepare publication-ready table
-RMST_Table_Word <- RMST_Table %>%
-  transmute(
+################################################################
+# 1. Analysis settings
+################################################################
 
-    Cardiomyopathy,
+# Include events occurring on the index date
+Include_Index_Day <- TRUE
 
-    N_CM = format(
-      N_CM, big.mark = ",", trim = TRUE
-    ),
 
-    N_Control = format(
-      N_Control, big.mark = ",", trim = TRUE
-    ),
+################################################################
+# 2. Prepare event datasets
+################################################################
 
-    RMST_CM = sprintf("%.2f", RMST_CM_Years),
+Clean_Events <- function(Data) {
 
-    RMST_Control = sprintf("%.2f", RMST_Control_Years),
+  ID_Name <- if ("LopNr" %in% names(Data)) {
+    "LopNr"
+  } else {
+    "lopnr"
+  }
 
-    Difference_Years = sprintf(
-      "%.2f (%s)", Difference_Years, CI_95_Years
-    ),
+  stopifnot(
+    ID_Name %in% names(Data),
+    "INDATUM" %in% names(Data)
+  )
 
-    Difference_Months = sprintf(
-      "%.2f (%s)", Difference_Months, CI_95_Months
+  # Avoid incorrect conversion of numeric register dates
+  if (is.numeric(Data$INDATUM) &&
+      !inherits(Data$INDATUM, c("Date", "POSIXt"))) {
+    stop("Check numeric INDATUM date format")
+  }
+
+  Data %>%
+    ungroup() %>%
+    transmute(
+      lopnr = .data[[ID_Name]],
+      Event_Date = as.Date(INDATUM)
+    ) %>%
+    filter(
+      !is.na(lopnr),
+      !is.na(Event_Date)
+    ) %>%
+    distinct() %>%
+    arrange(lopnr, Event_Date)
+}
+
+
+STROKE_Events <- Clean_Events(STROKE)
+
+HF_Events <- Clean_Events(HF)
+
+PM_Events_Raw <- Clean_Events(PACEMAKER_PM)
+
+ICD_Events <- Clean_Events(PACEMAKER_ICD)
+
+
+# Exclude procedures recorded as both PM and ICD
+# for the same individual on the same date
+
+PM_Events <- PM_Events_Raw %>%
+  anti_join(
+    ICD_Events,
+    by = c("lopnr", "Event_Date")
+  )
+
+
+################################################################
+# 3. Function to identify event history and first event
+#    from the individual index date
+################################################################
+
+Add_Event_Dates <- function(Data, Events, Prefix) {
+
+  # Keep relevant individuals only
+  Events <- Events %>%
+    filter(lopnr %in% Data$lopnr)
+
+  # Store all event dates for each individual
+  Date_List <- split(
+    as.numeric(Events$Event_Date),
+    as.character(Events$lopnr)
+  )
+
+  Date_List <- lapply(
+    Date_List,
+    function(x) sort(unique(x))
+  )
+
+  # Match patient/control identifiers to event history
+  ID_Index <- match(
+    as.character(Data$lopnr),
+    names(Date_List)
+  )
+
+  Index_Date <- as.numeric(Data$FIRST_DATE)
+
+  # Identify prevalent events and first eligible event
+  Event_Info <- vapply(
+    seq_len(nrow(Data)),
+    function(i) {
+
+      j <- ID_Index[i]
+
+      # Individual has no recorded outcome
+      if (is.na(j)) {
+        return(c(0, NA_real_))
+      }
+
+      Dates <- Date_List[[j]]
+
+      Boundary <- Index_Date[i] -
+        as.integer(Include_Index_Day)
+
+      # Number of event dates before eligible follow-up
+      k <- findInterval(Boundary, Dates)
+
+      Previous_Event <- as.numeric(k > 0)
+
+      First_Event <- if (k < length(Dates)) {
+        Dates[k + 1L]
+      } else {
+        NA_real_
+      }
+
+      c(Previous_Event, First_Event)
+    },
+
+    FUN.VALUE = numeric(2)
+  )
+
+  # Add prevalent event indicator
+  Data[[paste0("Prev_", Prefix)]] <-
+    as.integer(Event_Info[1, ])
+
+  # Add first eligible event date
+  Data[[paste0("Date_", Prefix)]] <-
+    as.Date(
+      Event_Info[2, ],
+      origin = "1970-01-01"
     )
+
+  return(Data)
+}
+
+
+################################################################
+# 4. Function to add all additional clinical outcomes
+################################################################
+
+Prepare_Additional_Outcomes <- function(Data) {
+
+  Data <- Data %>%
+    ungroup() %>%
+    mutate(
+      FIRST_DATE = as.Date(FIRST_DATE),
+      End_Date = as.Date(End_Date),
+      Group = factor(
+        Group,
+        levels = c("Control", "CM")
+      )
+    )
+
+  # Essential integrity checks
+  stopifnot(
+    nrow(Data) > 0,
+    !anyNA(Data$lopnr),
+    !anyNA(Data$case),
+    !anyNA(Data$FIRST_DATE),
+    !anyNA(Data$End_Date),
+    !anyNA(Data$Group),
+    !anyNA(Data$Event),
+    all(Data$Event %in% c(0, 1)),
+    all(Data$End_Date >= Data$FIRST_DATE),
+    !anyDuplicated(Data[c("case", "lopnr")])
   )
 
+  Data %>%
 
-# Create formatted Word table
-RMST_FT <- flextable(RMST_Table_Word) %>%
+    # Heart failure hospitalization
+    Add_Event_Dates(
+      Events = HF_Events,
+      Prefix = "HF"
+    ) %>%
 
-  set_header_labels(
-    Cardiomyopathy = "Cardiomyopathy",
-    N_CM = "CM patients\n(N)",
-    N_Control = "Matched controls\n(N)",
-    RMST_CM = "RMST: CM\n(years)",
-    RMST_Control = "RMST: Controls\n(years)",
-    Difference_Years = "RMST difference\n(years, 95% CI)",
-    Difference_Months = "RMST difference\n(months, 95% CI)"
-  ) %>%
+    # Stroke
+    Add_Event_Dates(
+      Events = STROKE_Events,
+      Prefix = "STROKE"
+    ) %>%
 
-  theme_booktabs() %>%
-  font(fontname = "Times New Roman", part = "all") %>%
-  fontsize(size = 11, part = "all") %>%
-  bold(part = "header") %>%
-  align(align = "center", part = "all") %>%
-  align(j = 1, align = "left", part = "all") %>%
-  valign(valign = "center", part = "all") %>%
-  padding(padding = 5, part = "all") %>%
-  autofit()
+    # Pacemaker implantation
+    Add_Event_Dates(
+      Events = PM_Events,
+      Prefix = "PM"
+    ) %>%
+
+    # ICD implantation
+    Add_Event_Dates(
+      Events = ICD_Events,
+      Prefix = "ICD"
+    )
+}
 
 
-# Set landscape page layout
-Word_Section <- prop_section(
-  page_size = page_size(orient = "landscape"),
-  page_margins = page_mar(
-    top = 0.75,
-    bottom = 0.75,
-    left = 0.75,
-    right = 0.75
-  )
+################################################################
+# 5. Create datasets for all four cardiomyopathy groups
+################################################################
+
+Total_CM_Outcomes <- Prepare_Additional_Outcomes(
+  Total_CM_Surv_Final
+)
+
+DCM_Outcomes <- Prepare_Additional_Outcomes(
+  DCM_Surv_Final
+)
+
+HCM_Outcomes <- Prepare_Additional_Outcomes(
+  HCM_Surv_Final
+)
+
+RCM_Outcomes <- Prepare_Additional_Outcomes(
+  RCM_Surv_Final
 )
 
 
-# Save Word document containing only the table
-save_as_docx(
-  RMST_FT,
-  path = "CM_RMST_5_Years_Table.docx",
-  pr_section = Word_Section
-)
+################################################################
+# 6. Store all four cohorts in a list
+################################################################
 
-################################################################
-###################### END OF EXPORT ###########################
-################################################################
+Outcome_Cohorts <- list(
+  "All CM" = Total_CM_Outcomes,
+  "DCM" = DCM_Outcomes,
+  "HCM" = HCM_Outcomes,
+  "RCM" = RCM_Outcomes
+)
