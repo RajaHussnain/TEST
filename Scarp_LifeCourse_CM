@@ -1,245 +1,50 @@
+Add_Event_Dates <- function(Data, Events, Prefix) {
 
-################################################################
-################################################################
-################ PREPARE ADDITIONAL OUTCOMES ##################
-################################################################
-################################################################
-
-library(dplyr)
-library(survival)
-
-
-################################################################
-# 1. Analysis settings
-################################################################
-
-# Include events occurring on the index date
-Include_Index_Day <- TRUE
-
-
-################################################################
-# 2. Prepare event datasets
-################################################################
-
-Clean_Events <- function(Data) {
-
-  ID_Name <- if ("LopNr" %in% names(Data)) {
-    "LopNr"
-  } else {
-    "lopnr"
-  }
-
-  stopifnot(
-    ID_Name %in% names(Data),
-    "INDATUM" %in% names(Data)
-  )
-
-  # Avoid incorrect conversion of numeric register dates
-  if (is.numeric(Data$INDATUM) &&
-      !inherits(Data$INDATUM, c("Date", "POSIXt"))) {
-    stop("Check numeric INDATUM date format")
-  }
-
-  Data %>%
+  # Identify the first recorded event for each individual
+  First_Events <- Events %>%
     ungroup() %>%
-    transmute(
-      lopnr = .data[[ID_Name]],
-      Event_Date = as.Date(INDATUM)
-    ) %>%
     filter(
       !is.na(lopnr),
       !is.na(Event_Date)
     ) %>%
-    distinct() %>%
-    arrange(lopnr, Event_Date)
-}
+    group_by(lopnr) %>%
+    summarise(
+      Event_Date = min(Event_Date),
+      .groups = "drop"
+    )
 
+  # Define variable names
+  Date_Name <- paste0("Date_", Prefix)
+  Prev_Name <- paste0("Prev_", Prefix)
+  Event_Name <- paste0("ev_", Prefix)
 
-STROKE_Events <- Clean_Events(STROKE)
+  # Rename event date
+  names(First_Events)[
+    names(First_Events) == "Event_Date"
+  ] <- Date_Name
 
-HF_Events <- Clean_Events(HF)
+  # Join event information to study population
+  Data <- Data %>%
+    ungroup() %>%
+    left_join(
+      First_Events,
+      by = "lopnr"
+    ) %>%
+    mutate(
 
-PM_Events_Raw <- Clean_Events(PACEMAKER_PM)
+      # Any recorded event
+      !!Prev_Name := if_else(
+        !is.na(.data[[Date_Name]]),
+        1L, 0L
+      ),
 
-ICD_Events <- Clean_Events(PACEMAKER_ICD)
-
-
-# Exclude procedures recorded as both PM and ICD
-# for the same individual on the same date
-
-PM_Events <- PM_Events_Raw %>%
-  anti_join(
-    ICD_Events,
-    by = c("lopnr", "Event_Date")
-  )
-
-
-################################################################
-# 3. Function to identify event history and first event
-#    from the individual index date
-################################################################
-
-Add_Event_Dates <- function(Data, Events, Prefix) {
-
-  # Keep relevant individuals only
-  Events <- Events %>%
-    filter(lopnr %in% Data$lopnr)
-
-  # Store all event dates for each individual
-  Date_List <- split(
-    as.numeric(Events$Event_Date),
-    as.character(Events$lopnr)
-  )
-
-  Date_List <- lapply(
-    Date_List,
-    function(x) sort(unique(x))
-  )
-
-  # Match patient/control identifiers to event history
-  ID_Index <- match(
-    as.character(Data$lopnr),
-    names(Date_List)
-  )
-
-  Index_Date <- as.numeric(Data$FIRST_DATE)
-
-  # Identify prevalent events and first eligible event
-  Event_Info <- vapply(
-    seq_len(nrow(Data)),
-    function(i) {
-
-      j <- ID_Index[i]
-
-      # Individual has no recorded outcome
-      if (is.na(j)) {
-        return(c(0, NA_real_))
-      }
-
-      Dates <- Date_List[[j]]
-
-      Boundary <- Index_Date[i] -
-        as.integer(Include_Index_Day)
-
-      # Number of event dates before eligible follow-up
-      k <- findInterval(Boundary, Dates)
-
-      Previous_Event <- as.numeric(k > 0)
-
-      First_Event <- if (k < length(Dates)) {
-        Dates[k + 1L]
-      } else {
-        NA_real_
-      }
-
-      c(Previous_Event, First_Event)
-    },
-
-    FUN.VALUE = numeric(2)
-  )
-
-  # Add prevalent event indicator
-  Data[[paste0("Prev_", Prefix)]] <-
-    as.integer(Event_Info[1, ])
-
-  # Add first eligible event date
-  Data[[paste0("Date_", Prefix)]] <-
-    as.Date(
-      Event_Info[2, ],
-      origin = "1970-01-01"
+      # Event on or after FIRST_DATE
+      !!Event_Name := if_else(
+        !is.na(.data[[Date_Name]]) &
+          .data[[Date_Name]] >= FIRST_DATE,
+        1L, 0L
+      )
     )
 
   return(Data)
 }
-
-
-################################################################
-# 4. Function to add all additional clinical outcomes
-################################################################
-
-Prepare_Additional_Outcomes <- function(Data) {
-
-  Data <- Data %>%
-    ungroup() %>%
-    mutate(
-      FIRST_DATE = as.Date(FIRST_DATE),
-      End_Date = as.Date(End_Date),
-      Group = factor(
-        Group,
-        levels = c("Control", "CM")
-      )
-    )
-
-  # Essential integrity checks
-  stopifnot(
-    nrow(Data) > 0,
-    !anyNA(Data$lopnr),
-    !anyNA(Data$case),
-    !anyNA(Data$FIRST_DATE),
-    !anyNA(Data$End_Date),
-    !anyNA(Data$Group),
-    !anyNA(Data$Event),
-    all(Data$Event %in% c(0, 1)),
-    all(Data$End_Date >= Data$FIRST_DATE),
-    !anyDuplicated(Data[c("case", "lopnr")])
-  )
-
-  Data %>%
-
-    # Heart failure hospitalization
-    Add_Event_Dates(
-      Events = HF_Events,
-      Prefix = "HF"
-    ) %>%
-
-    # Stroke
-    Add_Event_Dates(
-      Events = STROKE_Events,
-      Prefix = "STROKE"
-    ) %>%
-
-    # Pacemaker implantation
-    Add_Event_Dates(
-      Events = PM_Events,
-      Prefix = "PM"
-    ) %>%
-
-    # ICD implantation
-    Add_Event_Dates(
-      Events = ICD_Events,
-      Prefix = "ICD"
-    )
-}
-
-
-################################################################
-# 5. Create datasets for all four cardiomyopathy groups
-################################################################
-
-Total_CM_Outcomes <- Prepare_Additional_Outcomes(
-  Total_CM_Surv_Final
-)
-
-DCM_Outcomes <- Prepare_Additional_Outcomes(
-  DCM_Surv_Final
-)
-
-HCM_Outcomes <- Prepare_Additional_Outcomes(
-  HCM_Surv_Final
-)
-
-RCM_Outcomes <- Prepare_Additional_Outcomes(
-  RCM_Surv_Final
-)
-
-
-################################################################
-# 6. Store all four cohorts in a list
-################################################################
-
-Outcome_Cohorts <- list(
-  "All CM" = Total_CM_Outcomes,
-  "DCM" = DCM_Outcomes,
-  "HCM" = HCM_Outcomes,
-  "RCM" = RCM_Outcomes
-)
