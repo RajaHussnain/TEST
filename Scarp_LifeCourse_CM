@@ -1,827 +1,41 @@
 
 ################################################################
-################################################################
-################### COX REGRESSION ANALYSIS ###################
-################################################################
+################## EXPORT COX TABLE TO WORD ###################
 ################################################################
 
 library(dplyr)
-library(survival)
+library(officer)
 
 
 ################################################################
-# 1. Analysis settings
+# 1. Prepare final reporting table
 ################################################################
 
-# Include previous HF/stroke patients and identify their
-# first event from index onwards
-HF_Stroke_Mode <- "post_index"
-
-# Alternative: analyse first-ever recorded events
-# HF_Stroke_Mode <- "first_recorded"
-
-# Pacemaker analysis settings
-Exclude_Prior_ICD <- TRUE
-Censor_PM_At_ICD <- TRUE
-
-# TRUE = matched stratified Cox regression
-# FALSE = pooled unadjusted Cox regression
-Matched_Cox <- TRUE
-
-
-################################################################
-# 2. Define cohorts
-################################################################
-
-Outcome_Cohorts <- list(
-  "All CM" = Total_CM_Outcomes,
-  "DCM"    = DCM_Outcomes,
-  "HCM"    = HCM_Outcomes,
-  "RCM"    = RCM_Outcomes
-)
-
-
-################################################################
-# 3. Define event variables
-################################################################
-
-Outcome_Definitions <- data.frame(
-
-  Outcome = c(
-    "All-cause mortality",
-    "Cardiovascular mortality",
-    "Sudden cardiac death",
-    "Heart failure hospitalization",
-    "Stroke",
-    "Pacemaker implantation",
-    "ICD implantation"
-  ),
-
-  Event_Variable = c(
-    "ev_do",
-    "ev_cvdo",
-    "ev_scddo",
-    "ev_HF",
-    "ev_STROKE",
-    "ev_PM",
-    "ev_ICD"
-  ),
-
-  Date_Variable = c(
-    "Death_dt",
-    "Death_dt",
-    "Death_dt",
-    "Date_HF",
-    "Date_STROKE",
-    "Date_PM",
-    "Date_ICD"
-  ),
-
-  Type = c(
-    "Mortality",
-    "Mortality",
-    "Mortality",
-    "Clinical",
-    "Clinical",
-    "Clinical",
-    "Clinical"
-  ),
-
-  stringsAsFactors = FALSE
-)
-
-
-################################################################
-# 4. Helper function for previous HF/stroke patients
-################################################################
-
-First_Post_Index <- function(Data, Events) {
-
-  Event_List <- split(
-    as.numeric(Events$Event_Date),
-    as.character(Events$lopnr)
-  )
-
-  Event_List <- lapply(
-    Event_List,
-    function(x) sort(unique(x[!is.na(x)]))
-  )
-
-  ID_Index <- match(
-    as.character(Data$lopnr),
-    names(Event_List)
-  )
-
-  Index_Date <- as.numeric(Data$FIRST_DATE)
-
-  Result <- vapply(
-
-    seq_len(nrow(Data)),
-
-    function(i) {
-
-      j <- ID_Index[i]
-
-      if (is.na(j)) {
-        return(NA_real_)
-      }
-
-      Dates <- Event_List[[j]]
-
-      Dates <- Dates[Dates >= Index_Date[i]]
-
-      if (length(Dates) == 0) {
-        return(NA_real_)
-      }
-
-      min(Dates)
-    },
-
-    FUN.VALUE = numeric(1)
-  )
-
-  as.Date(Result, origin = "1970-01-01")
-}
-
-
-################################################################
-# 5. Prepare outcome-specific Cox dataset
-################################################################
-
-Prepare_Cox_Data <- function(Data, Definition) {
-
-  Outcome_Name <- Definition$Outcome
-  Event_Var <- Definition$Event_Variable
-  Date_Var <- Definition$Date_Variable
-  Outcome_Type <- Definition$Type
-
-
-  ##############################################################
-  # Use existing event variables and dates
-  ##############################################################
-
-  Data <- Data %>%
-    ungroup() %>%
-    mutate(
-
-      Group = factor(
-        Group,
-        levels = c("Control", "CM")
-      ),
-
-      Outcome = Outcome_Name,
-
-      Outcome_Event = as.integer(
-        .data[[Event_Var]]
-      ),
-
-      Outcome_Date = as.Date(
-        .data[[Date_Var]]
-      ),
-
-      Censor_Date = End_Date,
-
-      Unknown_Cause = FALSE
-    )
-
-
-  ##############################################################
-  # Essential integrity checks
-  ##############################################################
-
-  stopifnot(
-    !anyNA(Data$lopnr),
-    !anyNA(Data$case),
-    !anyNA(Data$Group),
-    !anyNA(Data$FIRST_DATE),
-    !anyNA(Data$End_Date),
-    !anyNA(Data$Event),
-    all(Data$End_Date >= Data$FIRST_DATE),
-    all(Data$Event %in% c(0, 1)),
-    !anyDuplicated(Data[c("case", "lopnr")]),
-    all(
-      Data$Outcome_Event %in% c(0, 1) |
-        is.na(Data$Outcome_Event)
-    )
-  )
-
-
-  ##############################################################
-  # A. Mortality outcomes
-  ##############################################################
-
-  if (Outcome_Type == "Mortality") {
-
-    Data <- Data %>%
-      mutate(
-
-        # Identify deaths with missing cause-specific flag
-        Unknown_Cause =
-          Event == 1 & is.na(Outcome_Event),
-
-        # Use existing mortality indicator
-        Outcome_Event = as.integer(
-          Event == 1 &
-          !is.na(Outcome_Event) &
-          Outcome_Event == 1
-        ),
-
-        # Follow-up ends at death or end of study
-        Outcome_End = End_Date
-      )
-
-  } else {
-
-    ############################################################
-    # B. Clinical outcomes
-    ############################################################
-
-    stopifnot(!anyNA(Data$Outcome_Event))
-
-
-    ############################################################
-    # HF hospitalization and stroke
-    ############################################################
-
-    if (Event_Var %in% c("ev_HF", "ev_STROKE")) {
-
-      Previous_Event <-
-        !is.na(Data$Outcome_Date) &
-        Data$Outcome_Date < Data$FIRST_DATE
-
-      if (HF_Stroke_Mode == "post_index") {
-
-        # Use existing ev_ and Date_ variables for everyone
-        # except those whose first recorded event was pre-index
-
-        if (any(Previous_Event)) {
-
-          Events <- if (Event_Var == "ev_HF") {
-            HF_Events
-          } else {
-            STROKE_Events
-          }
-
-          New_Dates <- First_Post_Index(
-            Data[Previous_Event, , drop = FALSE],
-            Events
-          )
-
-          Data$Outcome_Date[Previous_Event] <-
-            New_Dates
-
-          Data$Outcome_Event[Previous_Event] <-
-            as.integer(!is.na(New_Dates))
-        }
-
-      } else if (HF_Stroke_Mode == "first_recorded") {
-
-        Data <- Data[!Previous_Event, , drop = FALSE]
-
-      } else {
-
-        stop("Invalid HF_Stroke_Mode")
-      }
-    }
-
-
-    ############################################################
-    # Pacemaker implantation
-    ############################################################
-
-    if (Event_Var == "ev_PM") {
-
-      # Exclude prevalent pacemaker carriers
-      Data <- Data %>%
-        filter(
-          is.na(Date_PM) |
-          Date_PM >= FIRST_DATE
-        )
-
-      # Exclude prevalent ICD carriers
-      if (Exclude_Prior_ICD) {
-
-        Data <- Data %>%
-          filter(
-            is.na(Date_ICD) |
-            Date_ICD >= FIRST_DATE
-          )
-      }
-
-      # Censor at subsequent ICD implantation
-      if (Censor_PM_At_ICD) {
-
-        Data <- Data %>%
-          mutate(
-
-            Censor_Date = if_else(
-
-              ev_ICD == 1 &
-              !is.na(Date_ICD) &
-              Date_ICD >= FIRST_DATE &
-              Date_ICD <= End_Date,
-
-              Date_ICD,
-
-              End_Date
-            )
-          )
-      }
-
-      # Do not count PM and ICD on same date as PM
-      Data <- Data %>%
-        mutate(
-
-          Outcome_Event = if_else(
-
-            !is.na(Date_PM) &
-            !is.na(Date_ICD) &
-            Date_PM == Date_ICD,
-
-            0L,
-
-            Outcome_Event
-          )
-        )
-    }
-
-
-    ############################################################
-    # ICD implantation
-    ############################################################
-
-    if (Event_Var == "ev_ICD") {
-
-      # Exclude prevalent ICD carriers
-      Data <- Data %>%
-        filter(
-          is.na(Date_ICD) |
-          Date_ICD >= FIRST_DATE
-        )
-    }
-
-
-    ############################################################
-    # Validate existing event indicator against follow-up
-    ############################################################
-
-    Data <- Data %>%
-      mutate(
-
-        Outcome_Event = as.integer(
-
-          Outcome_Event == 1 &
-
-          !is.na(Outcome_Date) &
-
-          Outcome_Date >= FIRST_DATE &
-
-          Outcome_Date <= Censor_Date
-        ),
-
-        # Follow-up ends at event or censoring
-        Outcome_End = if_else(
-
-          Outcome_Event == 1,
-
-          Outcome_Date,
-
-          Censor_Date
-        )
-      )
-  }
-
-
-  ##############################################################
-  # C. Calculate time to event
-  ##############################################################
-
-  Data <- Data %>%
-    mutate(
-
-      # Original calculated follow-up
-      FU_days_raw = as.numeric(
-        Outcome_End - FIRST_DATE
-      ),
-
-      # Same-day events/censoring assigned one day
-      FU_days = if_else(
-        FU_days_raw == 0,
-        1,
-        FU_days_raw
-      ),
-
-      FU_years = FU_days / 365.25
-    )
-
-
-  ##############################################################
-  # D. Retain valid matched sets
-  ##############################################################
-
-  Data <- Data %>%
-    group_by(case) %>%
-    filter(
-      any(Group == "CM") &
-      any(Group == "Control")
-    ) %>%
-    ungroup()
-
-
-  ##############################################################
-  # E. Keep variables required for analysis
-  ##############################################################
-
-  Data <- Data %>%
-    select(
-      lopnr,
-      case,
-      Group,
-      Outcome,
-      FIRST_DATE,
-      Death_dt,
-      End_Date,
-      Outcome_Date,
-      Censor_Date,
-      Outcome_End,
-      Outcome_Event,
-      FU_days_raw,
-      FU_days,
-      FU_years,
-      Unknown_Cause
-    )
-
-
-  stopifnot(
-    !anyNA(Data$FU_days),
-    !anyNA(Data$Outcome_Event),
-    all(Data$FU_days > 0),
-    all(Data$Outcome_End >= Data$FIRST_DATE),
-    all(Data$Outcome_End <= Data$Censor_Date),
-    all(Data$Outcome_Event %in% c(0, 1))
-  )
-
-  return(Data)
-}
-
-
-################################################################
-# 6. Function to run Cox regression
-################################################################
-
-Run_Cox_Analysis <- function(Data, Outcome_Name) {
-
-  # Identify patients and controls
-  CM <- Data$Group == "CM"
-  Control <- Data$Group == "Control"
-
-  # Population counts
-  N_CM <- sum(CM)
-  N_Control <- sum(Control)
-
-  # Event counts
-  Events_CM <- sum(Data$Outcome_Event[CM])
-  Events_Control <- sum(Data$Outcome_Event[Control])
-
-  # Person-years
-  PY_CM <- sum(Data$FU_years[CM])
-  PY_Control <- sum(Data$FU_years[Control])
-
-  # Incidence rates per 1000 person-years
-  IR_CM <- if (PY_CM > 0) {
-    Events_CM / PY_CM * 1000
-  } else {
-    NA_real_
-  }
-
-  IR_Control <- if (PY_Control > 0) {
-    Events_Control / PY_Control * 1000
-  } else {
-    NA_real_
-  }
-
-  # Check repeated individuals
-  N_Reused <- sum(duplicated(Data$lopnr))
-
-  HR <- NA_real_
-  Lower_CI <- NA_real_
-  Upper_CI <- NA_real_
-  P_Value <- NA_real_
-
-  Model_Note <- "OK"
-  Fit <- NULL
-
-
-  ##############################################################
-  # Fit Cox model
-  ##############################################################
-
-  if (
-    N_CM > 0 &&
-    N_Control > 0 &&
-    Events_CM > 0 &&
-    Events_Control > 0
-  ) {
-
-    Model_Warnings <- character()
-
-    Fit <- tryCatch(
-
-      withCallingHandlers(
-
-        {
-
-          if (Matched_Cox) {
-
-            # Matched Cox regression
-            coxph(
-              Surv(FU_days, Outcome_Event) ~
-                Group + strata(case),
-
-              data = Data,
-              cluster = case,
-              robust = TRUE,
-              ties = "efron",
-              x = TRUE,
-              model = TRUE
-            )
-
-          } else {
-
-            # Pooled unadjusted Cox regression
-            coxph(
-              Surv(FU_days, Outcome_Event) ~ Group,
-
-              data = Data,
-              cluster = case,
-              robust = TRUE,
-              ties = "efron",
-              x = TRUE,
-              model = TRUE
-            )
-          }
-        },
-
-        warning = function(w) {
-
-          Model_Warnings <<- c(
-            Model_Warnings,
-            conditionMessage(w)
-          )
-
-          invokeRestart("muffleWarning")
-        }
-      ),
-
-      error = function(e) e
-    )
-
-
-    ############################################################
-    # Extract hazard ratios and confidence intervals
-    ############################################################
-
-    if (inherits(Fit, "error")) {
-
-      Model_Note <- conditionMessage(Fit)
-      Fit <- NULL
-
-    } else if (length(Model_Warnings) > 0) {
-
-      Model_Note <- paste(
-        Model_Warnings,
-        collapse = "; "
-      )
-
-    } else {
-
-      Beta <- unname(coef(Fit)[1])
-      SE <- sqrt(vcov(Fit)[1, 1])
-
-      if (
-        is.finite(Beta) &&
-        is.finite(SE) &&
-        SE > 0 &&
-        is.finite(exp(Beta))
-      ) {
-
-        HR <- exp(Beta)
-
-        if (N_Reused == 0) {
-
-          Lower_CI <- exp(
-            Beta - qnorm(0.975) * SE
-          )
-
-          Upper_CI <- exp(
-            Beta + qnorm(0.975) * SE
-          )
-
-          P_Value <- 2 * pnorm(
-            abs(Beta / SE),
-            lower.tail = FALSE
-          )
-
-        } else {
-
-          Model_Note <-
-            "Reused individuals - CI requires review"
-        }
-
-      } else {
-
-        Model_Note <- "Unstable estimate"
-      }
-    }
-
-  } else {
-
-    Model_Note <- "Insufficient groups or events"
-  }
-
-
-  ##############################################################
-  # Return results
-  ##############################################################
-
-  Results <- data.frame(
-
-    Outcome = Outcome_Name,
-
-    N_CM = N_CM,
-    Events_CM = Events_CM,
-    PY_CM = PY_CM,
-    IR_CM = IR_CM,
-
-    N_Control = N_Control,
-    Events_Control = Events_Control,
-    PY_Control = PY_Control,
-    IR_Control = IR_Control,
-
-    HR = HR,
-    Lower_95CI = Lower_CI,
-    Upper_95CI = Upper_CI,
-    P_Value = P_Value,
-
-    N_Matched_Sets = n_distinct(Data$case),
-    N_Reused = N_Reused,
-    Unknown_Cause = sum(Data$Unknown_Cause),
-    Model_Note = Model_Note
-  )
-
-  return(
-    list(
-      Results = Results,
-      Model = Fit
-    )
-  )
-}
-
-
-################################################################
-# 7. Prepare all 28 outcome-specific datasets
-################################################################
-
-Cox_Data_All <- lapply(
-
-  Outcome_Cohorts,
-
-  function(Data) {
-
-    setNames(
-
-      lapply(
-
-        seq_len(nrow(Outcome_Definitions)),
-
-        function(i) {
-
-          Prepare_Cox_Data(
-            Data,
-            Outcome_Definitions[i, ]
-          )
-        }
-      ),
-
-      Outcome_Definitions$Outcome
-    )
-  }
-)
-
-
-################################################################
-# 8. Run all 28 Cox regression analyses
-################################################################
-
-Cox_Output <- lapply(
-
-  Cox_Data_All,
-
-  function(Cohort) {
-
-    setNames(
-
-      lapply(
-
-        names(Cohort),
-
-        function(Outcome) {
-
-          Run_Cox_Analysis(
-            Cohort[[Outcome]],
-            Outcome
-          )
-        }
-      ),
-
-      names(Cohort)
-    )
-  }
-)
-
-
-################################################################
-# 9. Combine all results
-################################################################
-
-Cox_Results <- bind_rows(
-
-  lapply(
-
-    Cox_Output,
-
-    function(Cohort) {
-
-      bind_rows(
-        lapply(Cohort, function(x) x$Results)
-      )
-    }
-  ),
-
-  .id = "Disease"
-)
-
-
-################################################################
-# 10. Store fitted Cox models
-################################################################
-
-Cox_Models <- lapply(
-
-  Cox_Output,
-
-  function(Cohort) {
-
-    lapply(
-      Cohort,
-      function(x) x$Model
-    )
-  }
-)
-
-
-################################################################
-# 11. Create reporting table
-################################################################
-
-Cox_Table_All <- Cox_Results %>%
-
+Cox_Table_Word <- Cox_Results %>%
+  ungroup() %>%
   transmute(
 
     Disease,
 
     Outcome,
 
-    `CM patients (N)` = N_CM,
-
-    `CM events (n)` = Events_CM,
-
-    `CM person-years` = round(
-      PY_CM, 1
+    `CM patients (n/N)` = paste0(
+      format(Events_CM, big.mark = ",", trim = TRUE),
+      "/",
+      format(N_CM, big.mark = ",", trim = TRUE)
     ),
 
-    `CM IR per 1000 PY` = round(
-      IR_CM, 2
-    ),
-
-    `Matched controls (N)` = N_Control,
-
-    `Control events (n)` = Events_Control,
-
-    `Control person-years` = round(
-      PY_Control, 1
-    ),
-
-    `Control IR per 1000 PY` = round(
-      IR_Control, 2
+    `Matched controls (n/N)` = paste0(
+      format(Events_Control, big.mark = ",", trim = TRUE),
+      "/",
+      format(N_Control, big.mark = ",", trim = TRUE)
     ),
 
     `Hazard ratio (95% CI)` = case_when(
 
       is.na(HR) ~ "Not estimated",
 
-      is.na(Lower_95CI) |
-      is.na(Upper_95CI) ~
+      is.na(Lower_95CI) | is.na(Upper_95CI) ~
         sprintf("%.2f (CI not estimated)", HR),
 
       TRUE ~ sprintf(
@@ -844,38 +58,68 @@ Cox_Table_All <- Cox_Results %>%
 
 
 ################################################################
-# 12. Create four final tables
+# 2. Create Word document
 ################################################################
 
-Cox_Table_Total_CM <- Cox_Table_All %>%
-  filter(Disease == "All CM") %>%
-  select(-Disease)
-
-Cox_Table_DCM <- Cox_Table_All %>%
-  filter(Disease == "DCM") %>%
-  select(-Disease)
-
-Cox_Table_HCM <- Cox_Table_All %>%
-  filter(Disease == "HCM") %>%
-  select(-Disease)
-
-Cox_Table_RCM <- Cox_Table_All %>%
-  filter(Disease == "RCM") %>%
-  select(-Disease)
+doc <- read_docx()
 
 
 ################################################################
-# 13. Display completion summary
+# 3. Set landscape page layout
+################################################################
+
+doc <- body_set_default_section(
+
+  doc,
+
+  prop_section(
+
+    page_size = page_size(
+      orient = "landscape"
+    ),
+
+    page_margins = page_mar(
+      top = 0.75,
+      bottom = 0.75,
+      left = 0.75,
+      right = 0.75
+    )
+  )
+)
+
+
+################################################################
+# 4. Add table to Word document
+################################################################
+
+doc <- body_add_table(
+
+  doc,
+
+  value = as.data.frame(Cox_Table_Word),
+
+  style = "table_template",
+
+  header = TRUE,
+
+  alignment = c(
+    "l", "l", "c", "c", "c", "c"
+  ),
+
+  first_row = TRUE
+)
+
+
+################################################################
+# 5. Save Word document
 ################################################################
 
 print(
-  Cox_Results %>%
-    count(Disease, name = "N_Analyses")
+  doc,
+  target = "CM_Cox_Regression_Table.docx"
 )
-
-message("Cox regression analyses completed.")
 
 
 ################################################################
-################### END OF COX ANALYSIS #######################
+###################### END OF EXPORT ###########################
 ################################################################
