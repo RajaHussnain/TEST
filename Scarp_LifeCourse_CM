@@ -1,83 +1,18 @@
 
 ################################################################
-################## EXPORT COX TABLE TO WORD ###################
+################## FORMAT AND EXPORT WORD TABLE ###############
 ################################################################
 
-library(dplyr)
 library(officer)
 
-
-################################################################
-# 1. Prepare final reporting table
-################################################################
-
-Cox_Table_Word <- Cox_Results %>%
-  ungroup() %>%
-  transmute(
-
-    Disease,
-
-    Outcome,
-
-    `CM patients (n/N)` = paste0(
-      format(Events_CM, big.mark = ",", trim = TRUE),
-      "/",
-      format(N_CM, big.mark = ",", trim = TRUE)
-    ),
-
-    `Matched controls (n/N)` = paste0(
-      format(Events_Control, big.mark = ",", trim = TRUE),
-      "/",
-      format(N_Control, big.mark = ",", trim = TRUE)
-    ),
-
-    `Hazard ratio (95% CI)` = case_when(
-
-      is.na(HR) ~ "Not estimated",
-
-      is.na(Lower_95CI) | is.na(Upper_95CI) ~
-        sprintf("%.2f (CI not estimated)", HR),
-
-      TRUE ~ sprintf(
-        "%.2f (%.2f to %.2f)",
-        HR,
-        Lower_95CI,
-        Upper_95CI
-      )
-    ),
-
-    `P-value` = case_when(
-
-      is.na(P_Value) ~ "-",
-
-      P_Value < 0.001 ~ "<0.001",
-
-      TRUE ~ sprintf("%.3f", P_Value)
-    )
-  )
-
-
-################################################################
-# 2. Create Word document
-################################################################
-
+# Create Word document
 doc <- read_docx()
 
-
-################################################################
-# 3. Set landscape page layout
-################################################################
-
+# Landscape page layout
 doc <- body_set_default_section(
-
   doc,
-
   prop_section(
-
-    page_size = page_size(
-      orient = "landscape"
-    ),
-
+    page_size = page_size(orient = "landscape"),
     page_margins = page_mar(
       top = 0.75,
       bottom = 0.75,
@@ -89,36 +24,220 @@ doc <- body_set_default_section(
 
 
 ################################################################
-# 4. Add table to Word document
+# Define table formatting
 ################################################################
 
-doc <- body_add_table(
+# Column widths
+Column_Widths <- c(
+  1000, 3450, 2200, 2300, 3500, 1230
+)
 
-  doc,
+# Escape special XML characters
+Escape_XML <- function(x) {
 
-  value = as.data.frame(Cox_Table_Word),
+  x <- as.character(x)
+  x[is.na(x)] <- ""
 
-  style = "table_template",
+  x <- gsub("&", "&amp;", x, fixed = TRUE)
+  x <- gsub("<", "&lt;", x, fixed = TRUE)
+  x <- gsub(">", "&gt;", x, fixed = TRUE)
 
-  header = TRUE,
+  x
+}
 
-  alignment = c(
-    "l", "l", "c", "c", "c", "c"
-  ),
 
-  first_row = TRUE
+################################################################
+# Function to create individual table cells
+################################################################
+
+Create_Cell <- function(Text, Column, Header = FALSE) {
+
+  Alignment <- if (Column <= 2) "left" else "center"
+
+  Bold <- if (Header) '<w:b/>' else ''
+
+  # Horizontal line below header only
+  Border <- if (Header) {
+    paste0(
+      '<w:tcBorders>',
+      '<w:bottom w:val="single" ',
+      'w:sz="6" w:color="595959"/>',
+      '</w:tcBorders>'
+    )
+  } else {
+    ''
+  }
+
+  paste0(
+
+    '<w:tc>',
+
+    '<w:tcPr>',
+    '<w:tcW w:w="', Column_Widths[Column],
+    '" w:type="dxa"/>',
+    Border,
+    '<w:vAlign w:val="center"/>',
+    '</w:tcPr>',
+
+    '<w:p>',
+    '<w:pPr>',
+    '<w:spacing w:before="0" w:after="0"/>',
+    '<w:jc w:val="', Alignment, '"/>',
+    '</w:pPr>',
+
+    '<w:r>',
+    '<w:rPr>',
+    '<w:rFonts w:ascii="Times New Roman" ',
+    'w:hAnsi="Times New Roman"/>',
+    Bold,
+    '<w:sz w:val="22"/>',
+    '</w:rPr>',
+
+    '<w:t xml:space="preserve">',
+    Escape_XML(Text),
+    '</w:t>',
+
+    '</w:r>',
+    '</w:p>',
+    '</w:tc>'
+  )
+}
+
+
+################################################################
+# Function to create table rows
+################################################################
+
+Create_Row <- function(Values, Header = FALSE) {
+
+  Cells <- vapply(
+    seq_along(Values),
+
+    function(j) {
+      Create_Cell(
+        Values[j],
+        Column = j,
+        Header = Header
+      )
+    },
+
+    FUN.VALUE = character(1)
+  )
+
+  Row_Properties <- if (Header) {
+    '<w:trPr><w:cantSplit/><w:tblHeader/></w:trPr>'
+  } else {
+    '<w:trPr><w:cantSplit/></w:trPr>'
+  }
+
+  paste0(
+    '<w:tr>',
+    Row_Properties,
+    paste(Cells, collapse = ""),
+    '</w:tr>'
+  )
+}
+
+
+################################################################
+# Create header and body rows
+################################################################
+
+Header_Row <- Create_Row(
+  names(Cox_Table_Word),
+  Header = TRUE
+)
+
+Body_Rows <- vapply(
+
+  seq_len(nrow(Cox_Table_Word)),
+
+  function(i) {
+
+    Create_Row(
+      unlist(
+        Cox_Table_Word[i, ],
+        use.names = FALSE
+      )
+    )
+  },
+
+  FUN.VALUE = character(1)
 )
 
 
 ################################################################
-# 5. Save Word document
+# Create complete table with booktabs-style borders
 ################################################################
+
+Table_XML <- paste0(
+
+  '<w:tbl xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">',
+
+  '<w:tblPr>',
+
+  '<w:tblW w:w="', sum(Column_Widths),
+  '" w:type="dxa"/>',
+
+  '<w:jc w:val="center"/>',
+
+  '<w:tblBorders>',
+
+  # Top and bottom horizontal lines
+  '<w:top w:val="single" w:sz="6" w:color="595959"/>',
+  '<w:bottom w:val="single" w:sz="6" w:color="595959"/>',
+
+  # Remove all other borders
+  '<w:left w:val="nil"/>',
+  '<w:right w:val="nil"/>',
+  '<w:insideH w:val="nil"/>',
+  '<w:insideV w:val="nil"/>',
+
+  '</w:tblBorders>',
+
+  '<w:tblLayout w:type="fixed"/>',
+
+  '<w:tblCellMar>',
+  '<w:top w:w="40" w:type="dxa"/>',
+  '<w:bottom w:w="40" w:type="dxa"/>',
+  '<w:left w:w="80" w:type="dxa"/>',
+  '<w:right w:w="80" w:type="dxa"/>',
+  '</w:tblCellMar>',
+
+  '</w:tblPr>',
+
+  '<w:tblGrid>',
+
+  paste0(
+    '<w:gridCol w:w="',
+    Column_Widths,
+    '"/>',
+    collapse = ""
+  ),
+
+  '</w:tblGrid>',
+
+  Header_Row,
+
+  paste(Body_Rows, collapse = ""),
+
+  '</w:tbl>'
+)
+
+
+################################################################
+# Add table and save Word document
+################################################################
+
+doc <- body_add_xml(
+  doc,
+  str = Table_XML
+)
 
 print(
   doc,
   target = "CM_Cox_Regression_Table.docx"
 )
-
 
 ################################################################
 ###################### END OF EXPORT ###########################
