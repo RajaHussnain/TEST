@@ -1,246 +1,40 @@
 library(tidyverse)
-library(emmeans)
-library(forestplot)
 
-# Data paths
-dataroot <- "/safe/data/APNC/SCARLET Riskfactors"
-der <- file.path(dataroot, "Data", "Derived")
-res <- file.path(dataroot, "Data", "Results")
+# Eligible population
+df <- adsl %>%
+  filter(excl == 0)
 
-# Load ADSL
-load(file.path(der, "adsl_FINAL.RData"))
-
-# Select relevant variables
-df <- adsl %>% select(group, LopNr, FAS, risk_group, match_id, Hypertension, Hypertensionyrs, Diabetes, Diabetesyrs, Dyslipidemia, Dyslipidemiayrs)
-
-# Check code
-table(df$group, useNA = "always")
-table(df$FAS, useNA = "always")
-table(df$risk_group, useNA = "always")
-table(df$group, df$risk_group, useNA = "always")
-str(df)
-df %>%
-  group_by(group) %>%
-  summarise(
-    N_rows = n(),
-    N_patients = n_distinct(LopNr),
-    N_match_id = n_distinct(match_id),
-    N_missing_match = sum(is.na(match_id))
-  )
-
-
-# Prepare the analysis population
-df <- df %>%
-  filter(FAS == 1) %>%
-  mutate(
-    group = str_to_lower(str_trim(as.character(group))),
-    group = case_when(
-      group %in% c("case", "cases") ~ "Case",
-      group %in% c("control", "controls") ~ "Control",
-      TRUE ~ NA_character_
-    ),
-    match_id = na_if(str_trim(as.character(match_id)), ""),
-    risk_group = na_if(str_trim(as.character(risk_group)), "")
-  )
-
-
-# Check group coding before continuing
-stopifnot(!anyNA(df$group))
-Cases <- df %>% filter(group == "Case")
-Controls <- df %>% filter(group == "Control")
-
-
-# Create the risk-group mapping
-case_risk <- Cases %>% filter(!is.na(match_id), !is.na(risk_group)) %>% distinct(match_id, risk_group)
-
-
-# Before joining, check that each match_id corresponds to only one risk category.
-# Identify conflicting risk groups
-check_match <- case_risk %>% count(match_id) %>% filter(n > 1)
-print(check_match)
-stopifnot(nrow(check_match) == 0)
-
-
-# Assign the case risk group to controls
-Controls <- Controls %>% rename(risk_group_original = risk_group) %>% left_join(case_risk, by = "match_id", na_matches = "never")
-# Check whether risk-group assignment was successful
-Controls %>% count(risk_group)
-# Identify controls without a corresponding risk group
-Controls %>% filter(is.na(risk_group)) %>% select(LopNr, match_id, risk_group_original)
-# Compare old and newly assigned risk groups
-table(Controls$risk_group_original, Controls$risk_group, useNA = "always")
-
-
-# Combine cases and controls
-analysis_data <- bind_rows(Cases, Controls)
-# Specify factor levels
-risk_levels <- c("No risk", "Medium risk", "High risk")
-# Check that observed risk levels match the assumed coding
-stopifnot(all(na.omit(analysis_data$risk_group) %in% risk_levels))
-analysis_data <- analysis_data %>% mutate(group = factor(group, levels = c("Control", "Case")), risk_group = factor(risk_group, levels = risk_levels))
-# Final checks
-table(analysis_data$group, analysis_data$risk_group, useNA = "always")
-analysis_data %>% count(group, LopNr) %>% filter(n > 1)
-
-
-# Restructure the dataset into long format
-outcomes <- c("Hypertension", "Diabetes", "Dyslipidemia")
-followup_vars <- c("Hypertensionyrs", "Diabetesyrs", "Dyslipidemiayrs")
-analysis_long <- map2_dfr(outcomes, followup_vars, function(outcome, followup) {
-    analysis_data %>%
-      transmute(
-        LopNr,
-        match_id,
-        group,
-        risk_group,
-        Exposure = outcome,
-        event = as.numeric(as.character(.data[[outcome]])),
-        person_years = as.numeric(as.character(.data[[followup]]))
-      )
-  }
-)
-analysis_long <- analysis_long %>% mutate(Exposure = factor(Exposure, levels = outcomes))
-
-
-# Check the event and follow-up variables
-table(analysis_long$Exposure, analysis_long$event, useNA = "always")
-analysis_long %>%
-  group_by(group, Exposure) %>%
-  summarise(
-    N = n(),
-    N_missing_event = sum(is.na(event)),
-    N_invalid_time = sum(is.na(person_years) | !is.finite(person_years) | person_years <= 0),
-    N_missing_risk = sum(is.na(risk_group)), .groups = "drop"
-  )
-
-
-# Prepare the model-ready dataset
-analysis_valid <- analysis_long %>%
+# Eligible cases
+Cases <- df %>%
   filter(
-    event %in% c(0, 1),
-    is.finite(person_years),
-    person_years > 0,
-    !is.na(risk_group)
+    group == "Case",
+    !is.na(risk_group),
+    !is.na(match_id)
   )
 
+# Mapping of risk group
+case_risk <- Cases %>%
+  distinct(match_id, risk_group)
 
-# Calculate the crude incidence rates first
-incidence_table <- analysis_valid %>%
-  group_by(group, Exposure, risk_group) %>%
-  summarise(
-    N = n(),
-    N_patients = n_distinct(LopNr),
-    Events = sum(event),
-    Person_years = sum(person_years),
-    IR = Events / Person_years * 10000,
-    .groups = "drop"
-  ) %>%
-  arrange(group, Exposure, risk_group)
-print(incidence_table, n = Inf)
+# QC: one risk group per matched set
+stopifnot(!anyDuplicated(case_risk$match_id))
 
-
-# Fit the first Poisson model
-df_control_ht <- analysis_valid %>% filter(group == "Control", Exposure == "Hypertension")
-poisson_model <- glm(event ~ risk_group + offset(log(person_years)), family = poisson(link = "log"), data = df_control_ht)
-summary(poisson_model)
-
-
-# Estimate incidence rates
-rates <- emmeans(poisson_model, ~ risk_group, offset = 0, type = "response")
-summary(rates)
-
-
-# Estimate the AER
-rates_response <- regrid(rates, transform = "response")
-AER_contrast <- contrast(rates_response, method = "trt.vs.ctrl", ref = 1, adjust = "none")
-AER <- confint(AER_contrast, level = 0.95) %>%
-  as.data.frame() %>% mutate(
-    AER = estimate * 10000,
-    Lower = asymp.LCL * 10000,
-    Upper = asymp.UCL * 10000
+# Eligible matched controls
+Controls <- df %>%
+  filter(group == "Control") %>%
+  select(-risk_group) %>%
+  inner_join(
+    case_risk,
+    by = "match_id",
+    na_matches = "never",
+    relationship = "many-to-one"
   )
-print(AER)
 
+# Final analysis dataset
+analysis_data <- bind_rows(Cases, Controls) %>%
+  arrange(match_id, group)
 
-# models for all outcomes and groups
-fit_aer <- function(dat) {
-  dat <- dat %>% mutate(risk_group = droplevels(risk_group))
-  # Check reference group
-  if (!"No risk" %in% levels(dat$risk_group)) {stop("No risk reference group is missing")}
-  if (nlevels(dat$risk_group) < 2) {stop("Insufficient risk groups for comparison")}
-
-  dat$risk_group <- relevel(dat$risk_group, ref = "No risk")
-
-  # Check for risk groups with zero events
-  event_check <- dat %>% group_by(risk_group) %>% summarise(Events = sum(event), .groups = "drop")
-
-  if (any(event_check$Events == 0)) {stop("Zero-event risk group: investigate before fitting")}
-
-  # Poisson regression
-  model <- glm(event ~ risk_group + offset(log(person_years)), family = poisson(link = "log"), data = dat)
-  stopifnot(model$converged)
-
-  # Estimated incidence rates
-  rates <- emmeans(model, ~ risk_group, offset = 0, type = "response")
-
-  # Absolute rate differences
-  aer <- contrast(regrid(rates, transform = "response"), method = "trt.vs.ctrl", ref = 1, adjust = "none")
-
-  # Extract estimates and confidence intervals
-  results <- confint(aer, level = 0.95) %>%
-    as.data.frame() %>%
-    transmute(
-      Risk_group = sub(" - No risk$", "", contrast),
-      Contrast = contrast,
-      AER = estimate * 10000,
-      Lower = asymp.LCL * 10000,
-      Upper = asymp.UCL * 10000
-    )
-  return(results)
-}
-
-forest_data <- analysis_valid %>%
-  group_by(group, Exposure) %>%
-  group_modify(~ fit_aer(.x)) %>%
-  ungroup() %>%
-  mutate(
-    Risk_group = factor(Risk_group, levels = c("Medium risk", "High risk"))
-  ) %>%
-  arrange(group, Exposure, Risk_group)
-print(forest_data, n = Inf)
-
-
-# Generate the forest plot
-plot_data <- forest_data %>%
-  mutate(Group = as.character(group), AER_text = sprintf("%.1f", AER), CI_text = sprintf("(%.1f, %.1f)", Lower, Upper)) %>%
-  group_by(Group, Exposure) %>%
-  mutate(Exposure_label = if_else(row_number() == 1, as.character(Exposure), "")) %>%
-  ungroup() %>%
-  group_by(Group) %>%
-  mutate(Group_label = if_else(row_number() == 1, Group, "")) %>%
-  ungroup()
-
-table_text <- rbind(c("Group", "Exposure", "Risk group", "AER", "95% CI"), cbind(plot_data$Group_label, plot_data$Exposure_label, as.character(plot_data$Risk_group), plot_data$AER_text, plot_data$CI_text))
-
-fp <- forestplot(
-  labeltext = table_text,
-  mean  = c(NA, plot_data$AER),
-  lower = c(NA, plot_data$Lower),
-  upper = c(NA, plot_data$Upper),
-  is.summary = c(TRUE, rep(FALSE, nrow(plot_data))),
-  zero = 0,
-  xlog = FALSE,
-  graph.pos = 6,
-  boxsize = 0.15,
-  lwd.ci = 2,
-  ci.vertices = TRUE,
-  ci.vertices.height = 0.10,
-  col = fpColors(box = "darkblue", line = "darkblue", zero = "grey50"),
-  xlab = "Absolute excess rate per 10,000 person-years",
-  txt_gp = fpTxtGp(label = grid::gpar(cex = 0.9), ticks = grid::gpar(cex = 0.9), xlab = grid::gpar(cex = 1))
-)
-print(fp)
-
-png(filename = file.path(res, "Figure_AER.png"), width = 3000, height = 2200, res = 300)
-print(fp)
-dev.off()
+# QC
+table(analysis_data$group,
+      analysis_data$risk_group,
+      useNA = "always")
