@@ -1,40 +1,18 @@
-library(tidyverse)
+df_temp3 <- df_temp3 %>%
+  mutate(
+    excl_inhosp_death = case_when(
+      is.na(BASELINE_INDATUM) |
+        is.na(BASELINE_UTDATUM) ~ NA_integer_,
 
-# Eligible population
-df <- adsl %>%
-  filter(excl == 0)
+      !is.na(Death_Dt) &
+        Death_Dt >= BASELINE_INDATUM &
+        Death_Dt <= BASELINE_UTDATUM ~ 1L,
 
-# Eligible cases
-Cases <- df %>%
-  filter(
-    group == "Case",
-    !is.na(risk_group),
-    !is.na(match_id)
+      TRUE ~ 0L
+    )
   )
 
-# Mapping of risk group
-case_risk <- Cases %>%
-  distinct(match_id, risk_group)
-
-# QC: one risk group per matched set
-stopifnot(!anyDuplicated(case_risk$match_id))
-
-# Eligible matched controls
-Controls <- df %>%
-  filter(group == "Control") %>%
-  select(-risk_group) %>%
-  inner_join(
-    case_risk,
-    by = "match_id",
-    na_matches = "never",
-    relationship = "many-to-one"
-  )
-
-# Final analysis dataset
-analysis_data <- bind_rows(Cases, Controls) %>%
-  arrange(match_id, group)
-
-# QC
-table(analysis_data$group,
-      analysis_data$risk_group,
-      useNA = "always")
+# Check among eligible patients
+df_temp3 %>%
+  filter(FAS == 1) %>%
+  count(excl_inhosp_death)
