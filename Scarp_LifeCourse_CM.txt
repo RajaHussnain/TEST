@@ -2,34 +2,37 @@
 df_temp3 %>%
   filter(FAS == 1, is.na(FAS_DISCHARGE)) %>%
   mutate(
-    REASON = case_when(
-      is.na(BASELINE_INDATUM) &
-        is.na(BASELINE_UTDATUM) ~ "Missing both dates",
+    SWENTRY_DISCHARGE = as.Date(DISCHARGEDATE),
+    
+    SWENTRY_DEATH = case_when(
+      LABDECEASED == 1 | AVDDECEASED == 1 ~ 1L,
+      LABDECEASED == 0 & AVDDECEASED == 0 ~ 0L,
+      TRUE ~ NA_integer_
+    ),
+    
+    DEATH_STATUS = case_when(
+      is.na(SWENTRY_DISCHARGE) ~
+        "Missing discharge date",
       
-      is.na(BASELINE_INDATUM) ~ "Missing admission date",
+      SWENTRY_DISCHARGE < BASELINE_DATE ~
+        "Discharge before TAVI",
       
-      is.na(BASELINE_UTDATUM) ~ "Missing discharge date",
-      
-      is.na(BASELINE_DATE) ~ "Missing TAVI date",
-      
-      BASELINE_INDATUM > BASELINE_DATE |
-        BASELINE_UTDATUM < BASELINE_DATE ~ "Inconsistent hospitalization dates",
-      
-      ev_do == 1 & is.na(Death_Dt) ~ "Missing death date",
+      ev_do == 1 & is.na(Death_Dt) ~
+        "Missing death date",
       
       !is.na(Death_Dt) &
-        Death_Dt < BASELINE_DATE ~ "Death before TAVI",
+        Death_Dt < BASELINE_DATE ~
+        "Death before TAVI",
       
-      TRUE ~ "Other"
+      !is.na(Death_Dt) &
+        Death_Dt <= SWENTRY_DISCHARGE ~
+        "Death on or before discharge",
+      
+      !is.na(Death_Dt) &
+        Death_Dt > SWENTRY_DISCHARGE ~
+        "Death after discharge",
+      
+      TRUE ~ "No registered death"
     )
   ) %>%
-  count(REASON)
-
-
-df_temp3 %>%
-  filter(FAS == 1, is.na(FAS_DISCHARGE)) %>%
-  summarise(
-    N = n(),
-    N_SWENTRY_DISCHARGE = sum(!is.na(DISCHARGEDATE)),
-    N_DEATH = sum(!is.na(Death_Dt))
-  )
+  count(DISCHARGETO, SWENTRY_DEATH, DEATH_STATUS)
