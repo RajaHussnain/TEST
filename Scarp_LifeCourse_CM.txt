@@ -1,18 +1,40 @@
+
+###########################################################
+#### DEATH DURING HOSPITALIZATION
+###########################################################
+
 df_temp3 <- df_temp3 %>%
   mutate(
     excl_inhosp_death = case_when(
+      
+      # Missing or inconsistent hospitalization dates
       is.na(BASELINE_INDATUM) |
-        is.na(BASELINE_UTDATUM) ~ NA_integer_,
-
+        is.na(BASELINE_UTDATUM) |
+        is.na(BASELINE_DATE) ~ NA_integer_,
+      
+      BASELINE_INDATUM > BASELINE_DATE |
+        BASELINE_UTDATUM < BASELINE_DATE ~ NA_integer_,
+      
+      # Registered death without a valid date
+      ev_do == 1 & is.na(Death_Dt) ~ NA_integer_,
+      
+      # Inconsistent death date
+      !is.na(Death_Dt) &
+        Death_Dt < BASELINE_DATE ~ NA_integer_,
+      
+      # Death during index hospitalization
       !is.na(Death_Dt) &
         Death_Dt >= BASELINE_INDATUM &
         Death_Dt <= BASELINE_UTDATUM ~ 1L,
-
+      
       TRUE ~ 0L
+    ),
+    
+    # Population discharged alive
+    FAS_DISCHARGE = case_when(
+      FAS == 0 ~ 0L,
+      FAS == 1 & excl_inhosp_death == 1 ~ 0L,
+      FAS == 1 & excl_inhosp_death == 0 ~ 1L,
+      TRUE ~ NA_integer_
     )
   )
-
-# Check among eligible patients
-df_temp3 %>%
-  filter(FAS == 1) %>%
-  count(excl_inhosp_death)
