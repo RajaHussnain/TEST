@@ -1,48 +1,35 @@
 
-# Population distribution
-
 df_temp3 %>%
-  count(FAS, excl_inhosp_death, FAS_DISCHARGE)
-
-
-# Population numbers
-
-df_temp3 %>%
-  summarise(
-    N_TOTAL = n(),
-    
-    N_FAS = sum(FAS == 1, na.rm = TRUE),
-    
-    N_INHOSP_DEATH = sum(
-      FAS == 1 & excl_inhosp_death == 1,
-      na.rm = TRUE
-    ),
-    
-    N_FAS_DISCHARGE = sum(
-      FAS_DISCHARGE == 1,
-      na.rm = TRUE
-    ),
-    
-    N_UNRESOLVED = sum(
-      FAS == 1 & is.na(FAS_DISCHARGE),
-      na.rm = TRUE
+  filter(FAS == 1, is.na(FAS_DISCHARGE)) %>%
+  mutate(
+    REASON = case_when(
+      is.na(BASELINE_INDATUM) &
+        is.na(BASELINE_UTDATUM) ~ "Missing both dates",
+      
+      is.na(BASELINE_INDATUM) ~ "Missing admission date",
+      
+      is.na(BASELINE_UTDATUM) ~ "Missing discharge date",
+      
+      is.na(BASELINE_DATE) ~ "Missing TAVI date",
+      
+      BASELINE_INDATUM > BASELINE_DATE |
+        BASELINE_UTDATUM < BASELINE_DATE ~ "Inconsistent hospitalization dates",
+      
+      ev_do == 1 & is.na(Death_Dt) ~ "Missing death date",
+      
+      !is.na(Death_Dt) &
+        Death_Dt < BASELINE_DATE ~ "Death before TAVI",
+      
+      TRUE ~ "Other"
     )
-  )
-
-
-# Check duplicate patients
-
-df_temp3 %>%
-  count(LopNr) %>%
-  filter(n > 1)
-
-
-# Emigration before or on discharge
-
-df_temp3 %>%
-  filter(
-    FAS_DISCHARGE == 1,
-    !is.na(Imig_Dt),
-    Imig_Dt <= BASELINE_UTDATUM
   ) %>%
-  summarise(N = n())
+  count(REASON)
+
+
+df_temp3 %>%
+  filter(FAS == 1, is.na(FAS_DISCHARGE)) %>%
+  summarise(
+    N = n(),
+    N_SWENTRY_DISCHARGE = sum(!is.na(DISCHARGEDATE)),
+    N_DEATH = sum(!is.na(Death_Dt))
+  )
