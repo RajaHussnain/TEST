@@ -1,7 +1,73 @@
+# First, investigate the missing NPR hospitalization matches
+# Patients with missing index hospitalization
 
-df_temp3 %>%
+UNRESOLVED <- df_temp3 %>%
   filter(FAS == 1, is.na(FAS_DISCHARGE)) %>%
+  select(LopNr, BASELINE_DATE)
+
+
+# Retrieve inpatient records
+
+SV_CHECK <- read_parquet(
+  "/safe/data/SCARP/DATA_2024/PARQUET/ut_r_par_sv_19328_2023.parquet"
+) %>%
+  filter(LopNr %in% UNRESOLVED$LopNr) %>%
+  select(LopNr, INDATUM, UTDATUM) %>%
+  mutate(across(c(INDATUM, UTDATUM), as.Date)) %>%
+  left_join(UNRESOLVED, by = "LopNr")
+
+
+# Identify reason for missing hospitalization match
+
+SV_CHECK2 <- SV_CHECK %>%
+  group_by(LopNr) %>%
+  summarise(
+    N_RECORDS = n(),
+    VALID_DATES = any(
+      !is.na(INDATUM) &
+      !is.na(UTDATUM) &
+      INDATUM <= UTDATUM
+    ),
+    TAVI_MATCH = any(
+      BASELINE_DATE >= INDATUM &
+      BASELINE_DATE <= UTDATUM,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+
+UNRESOLVED %>%
+  left_join(SV_CHECK2, by = "LopNr") %>%
   mutate(
+    REASON = case_when(
+      is.na(N_RECORDS) ~ "No NPR inpatient records",
+      !VALID_DATES ~ "No valid hospitalization dates",
+      TAVI_MATCH ~ "TAVI matches NPR - review algorithm",
+      TRUE ~ "No record containing TAVI date"
+    )
+  ) %>%
+  count(REASON)
+
+
+
+
+# Improve FAS_DISCHARGE using SWENTRY information
+
+###########################################################
+#### ADDITIONAL SWENTRY DISCHARGE INFORMATION
+###########################################################
+
+# Change to TRUE only after approving the SWENTRY fallback
+ALLOW_SWENTRY_HOME <- FALSE
+
+df_temp3 <- df_temp3 %>%
+  ungroup() %>%
+  mutate(
+    # Preserve original NPR-based results
+    FAS_DISCHARGE_NPR = FAS_DISCHARGE,
+    excl_inhosp_death_NPR = excl_inhosp_death,
+    
     SWENTRY_DISCHARGE = as.Date(DISCHARGEDATE),
     
     SWENTRY_DEATH = case_when(
@@ -10,29 +76,176 @@ df_temp3 %>%
       TRUE ~ NA_integer_
     ),
     
-    DEATH_STATUS = case_when(
-      is.na(SWENTRY_DISCHARGE) ~
-        "Missing discharge date",
-      
-      SWENTRY_DISCHARGE < BASELINE_DATE ~
-        "Discharge before TAVI",
-      
-      ev_do == 1 & is.na(Death_Dt) ~
-        "Missing death date",
-      
+    # Eligible patients without matched NPR hospitalization
+    SWENTRY_UNMATCHED =
+      FAS == 1 &
+      is.na(FAS_DISCHARGE_NPR) &
+      is.na(BASELINE_INDATUM) &
+      is.na(BASELINE_UTDATUM),
+    
+    # In-hospital death supported by SWENTRY and CDR
+    SWENTRY_INHOSP_DEATH = coalesce(
+      SWENTRY_UNMATCHED &
+      SWENTRY_DEATH == 1 &
+      is.na(DISCHARGETO) &
+      !is.na(SWENTRY_DISCHARGE) &
       !is.na(Death_Dt) &
-        Death_Dt < BASELINE_DATE ~
-        "Death before TAVI",
-      
-      !is.na(Death_Dt) &
-        Death_Dt <= SWENTRY_DISCHARGE ~
-        "Death on or before discharge",
-      
-      !is.na(Death_Dt) &
-        Death_Dt > SWENTRY_DISCHARGE ~
-        "Death after discharge",
-      
-      TRUE ~ "No registered death"
+      SWENTRY_DISCHARGE >= BASELINE_DATE &
+      Death_Dt >= BASELINE_DATE &
+      Death_Dt <= SWENTRY_DISCHARGE,
+      FALSE
+    ),
+    
+    # Potentially recover patients discharged home
+    SWENTRY_HOME_OK = coalesce(
+      SWENTRY_UNMATCHED &
+      DISCHARGETO == 1 &
+      !is.na(SWENTRY_DISCHARGE) &
+      SWENTRY_DISCHARGE >= BASELINE_DATE &
+      (is.na(SWENTRY_DEATH) | SWENTRY_DEATH == 0) &
+      (is.na(Death_Dt) | Death_Dt > SWENTRY_DISCHARGE) &
+      !(coalesce(ev_do == 1, FALSE) & is.na(Death_Dt)),
+      FALSE
+    ),
+    
+    # Final discharge date for survivors
+    FINAL_DISCHARGE_DATE = case_when(
+      FAS_DISCHARGE_NPR == 1 ~ BASELINE_UTDATUM,
+      ALLOW_SWENTRY_HOME & SWENTRY_HOME_OK ~ SWENTRY_DISCHARGE,
+      TRUE ~ as.Date(NA)
+    ),
+    
+    DISCHARGE_SOURCE = case_when(
+      FAS_DISCHARGE_NPR == 1 ~ "NPR",
+      ALLOW_SWENTRY_HOME & SWENTRY_HOME_OK ~ "SWENTRY",
+      TRUE ~ NA_character_
+    ),
+    
+    # Updated in-hospital death classification
+    excl_inhosp_death = case_when(
+      SWENTRY_INHOSP_DEATH ~ 1L,
+      ALLOW_SWENTRY_HOME & SWENTRY_HOME_OK ~ 0L,
+      TRUE ~ excl_inhosp_death_NPR
+    ),
+    
+    # Updated discharged-alive population
+    FAS_DISCHARGE = case_when(
+      FAS == 0 ~ 0L,
+      FAS == 1 & excl_inhosp_death == 1 ~ 0L,
+      FAS == 1 & excl_inhosp_death == 0 ~ 1L,
+      TRUE ~ NA_integer_
     )
-  ) %>%
-  count(DISCHARGETO, SWENTRY_DEATH, DEATH_STATUS)
+  )
+
+
+# QC
+df_temp3 %>%
+  filter(FAS == 1) %>%
+  count(
+    FAS_DISCHARGE_NPR,
+    FAS_DISCHARGE,
+    DISCHARGE_SOURCE
+  )
+
+df_temp3 %>%
+  summarise(
+    N_FAS = sum(FAS == 1, na.rm = TRUE),
+    N_SWENTRY_HOME = sum(SWENTRY_HOME_OK),
+    N_SWENTRY_DEATH = sum(SWENTRY_INHOSP_DEATH),
+    N_INHOSP_DEATH = sum(
+      FAS == 1 & excl_inhosp_death == 1,
+      na.rm = TRUE
+    ),
+    N_DISCHARGE = sum(FAS_DISCHARGE == 1, na.rm = TRUE),
+    N_UNRESOLVED = sum(
+      FAS == 1 & is.na(FAS_DISCHARGE),
+      na.rm = TRUE
+    )
+  )
+
+
+
+# Replacement all-cause mortality code
+###########################################################
+#### ALL-CAUSE MORTALITY
+###########################################################
+
+df_temp4 <- df_temp3 %>%
+  mutate(
+    EOS_Date = as.Date("2023-12-31"),
+    
+    across(
+      c(BASELINE_DATE, FINAL_DISCHARGE_DATE,
+        Imig_Dt, Death_Dt),
+      as.Date
+    ),
+    
+    # Start of follow-up
+    FU_START = FINAL_DISCHARGE_DATE,
+    
+    # Administrative or emigration censoring
+    CENSOR_DATE = pmin(
+      Imig_Dt, EOS_Date,
+      na.rm = TRUE
+    ),
+    
+    # Check that post-discharge follow-up is possible
+    FU_VALID =
+      coalesce(FAS_DISCHARGE == 1, FALSE) &
+      !is.na(FU_START) &
+      CENSOR_DATE > FU_START &
+      (is.na(Death_Dt) | Death_Dt > FU_START),
+    
+    # End of follow-up
+    END_DATE = if_else(
+      FU_VALID,
+      pmin(CENSOR_DATE, Death_Dt, na.rm = TRUE),
+      as.Date(NA)
+    ),
+    
+    # All-cause mortality
+    EV_DEATH = case_when(
+      !FU_VALID ~ NA_integer_,
+      !is.na(Death_Dt) & Death_Dt <= CENSOR_DATE ~ 1L,
+      TRUE ~ 0L
+    ),
+    
+    EV_DEATH_DAYS = as.numeric(END_DATE - FU_START),
+    EV_DEATH_YEARS = EV_DEATH_DAYS / 365.25,
+    
+    # Three-month and twelve-month analysis horizons
+    FU_3M = lubridate::add_with_rollback(
+      FU_START, lubridate::period(months = 3)
+    ),
+    
+    FU_12M = lubridate::add_with_rollback(
+      FU_START, lubridate::period(months = 12)
+    ),
+    
+    # Three-month mortality
+    EV_DEATH3M = case_when(
+      !FU_VALID ~ NA_integer_,
+      EV_DEATH == 1 & END_DATE <= FU_3M ~ 1L,
+      TRUE ~ 0L
+    ),
+    
+    EV_DEATH3M_DAYS = as.numeric(
+      pmin(END_DATE, FU_3M) - FU_START
+    ),
+    
+    # Twelve-month mortality
+    EV_DEATH12M = case_when(
+      !FU_VALID ~ NA_integer_,
+      EV_DEATH == 1 & END_DATE <= FU_12M ~ 1L,
+      TRUE ~ 0L
+    ),
+    
+    EV_DEATH12M_DAYS = as.numeric(
+      pmin(END_DATE, FU_12M) - FU_START
+    ),
+    
+    # Length of stay following TAVI
+    STAY_LENGTH_TAVI = as.numeric(
+      FINAL_DISCHARGE_DATE - BASELINE_DATE
+    )
+  )
