@@ -1,84 +1,101 @@
 
 ###########################################################
-#### DEATH DURING HOSPITALIZATION
+#### ALL-CAUSE MORTALITY
 ###########################################################
 
 df_temp3 <- df_temp3 %>%
   ungroup() %>%
-  mutate(
-    # Missing index hospitalization information
-    excl_missing_hosp = case_when(
-      FAS == 1 ~ as.integer(
-        is.na(BASELINE_INDATUM) |
-        is.na(BASELINE_UTDATUM) |
-        is.na(BASELINE_DATE)
-      ),
-      TRUE ~ NA_integer_
-    ),
-    
-    # In-hospital death
-    excl_inhosp_death = case_when(
-      FAS != 1 ~ NA_integer_,
-      excl_missing_hosp == 1 ~ NA_integer_,
-      
-      BASELINE_INDATUM > BASELINE_DATE |
-        BASELINE_UTDATUM < BASELINE_DATE ~ NA_integer_,
-      
-      ev_do == 1 & is.na(Death_Dt) ~ NA_integer_,
-      
-      !is.na(Death_Dt) &
-        Death_Dt < BASELINE_DATE ~ NA_integer_,
-      
-      !is.na(Death_Dt) &
-        Death_Dt >= BASELINE_INDATUM &
-        Death_Dt <= BASELINE_UTDATUM ~ 1L,
-      
-      TRUE ~ 0L
-    ),
-    
-    # Population eligible for post-discharge analysis
-    FAS_DISCHARGE = case_when(
-      FAS == 0 ~ 0L,
-      FAS == 1 & excl_missing_hosp == 1 ~ 0L,
-      FAS == 1 & excl_inhosp_death == 1 ~ 0L,
-      FAS == 1 & excl_inhosp_death == 0 ~ 1L,
-      TRUE ~ NA_integer_
-    )
-  )
-
-
-
-# QC
-df_temp3 %>%
-  summarise(
-    N_TOTAL = n(),
-    N_FAS = sum(FAS == 1, na.rm = TRUE),
-    N_MISSING_HOSP = sum(
-      FAS == 1 & excl_missing_hosp == 1,
-      na.rm = TRUE
-    ),
-    N_INHOSP_DEATH = sum(
-      FAS == 1 & excl_inhosp_death == 1,
-      na.rm = TRUE
-    ),
-    N_FAS_DISCHARGE = sum(
-      FAS_DISCHARGE == 1,
-      na.rm = TRUE
-    ),
-    N_UNRESOLVED = sum(
-      FAS == 1 & is.na(FAS_DISCHARGE),
-      na.rm = TRUE
-    )
-  )
-
-
-
-# ALL cause mortality date
-df_temp3 <- df_temp3 %>%
   mutate(
     FINAL_DISCHARGE_DATE = if_else(
       FAS_DISCHARGE == 1,
       as.Date(BASELINE_UTDATUM),
       as.Date(NA)
     )
+  )
+
+df_temp4 <- df_temp3 %>%
+  mutate(
+    EOS_Date = as.Date("2023-12-31"),
+    
+    across(
+      c(BASELINE_DATE, FINAL_DISCHARGE_DATE,
+        Imig_Dt, EOS_Date, Death_Dt),
+      as.Date
+    ),
+    
+    # START OF FOLLOW-UP
+    FU_START = FINAL_DISCHARGE_DATE,
+    
+    # CENSORING DATE
+    CENSOR_DATE = pmin(
+      Imig_Dt, EOS_Date, na.rm = TRUE
+    ),
+    
+    # VALID FOLLOW-UP
+    FU_VALID =
+      coalesce(FAS_DISCHARGE == 1, FALSE) &
+      !is.na(FU_START) &
+      CENSOR_DATE > FU_START &
+      (is.na(Death_Dt) | Death_Dt > FU_START),
+    
+    # END OF FOLLOW-UP
+    END_DATE = if_else(
+      FU_VALID,
+      pmin(CENSOR_DATE, Death_Dt, na.rm = TRUE),
+      as.Date(NA)
+    ),
+    
+    # ALL-CAUSE MORTALITY
+    EV_DEATH = case_when(
+      !FU_VALID ~ NA_integer_,
+      !is.na(Death_Dt) & Death_Dt <= CENSOR_DATE ~ 1L,
+      TRUE ~ 0L
+    ),
+    
+    EV_DEATH_DAYS = as.numeric(END_DATE - FU_START),
+    EV_DEATH_YEARS = EV_DEATH_DAYS / 365.25,
+    
+    # HOSPITAL LENGTH OF STAY
+    STAY_LENGTH = as.numeric(
+      BASELINE_UTDATUM - BASELINE_INDATUM
+    ),
+    
+    STAY_LENGTH_TAVI = as.numeric(
+      BASELINE_UTDATUM - BASELINE_DATE
+    ),
+    
+    # FOLLOW-UP HORIZONS
+    FU_3M = lubridate::add_with_rollback(
+      FU_START, lubridate::period(months = 3)
+    ),
+    
+    FU_12M = lubridate::add_with_rollback(
+      FU_START, lubridate::period(months = 12)
+    ),
+    
+    # 3-MONTH ALL-CAUSE MORTALITY
+    EV_DEATH3M = case_when(
+      !FU_VALID ~ NA_integer_,
+      EV_DEATH == 1 & END_DATE <= FU_3M ~ 1L,
+      TRUE ~ 0L
+    ),
+    
+    EV_DEATH3M_DAYS = as.numeric(
+      pmin(END_DATE, FU_3M) - FU_START
+    ),
+    
+    EV_DEATH3M_YEARS = EV_DEATH3M_DAYS / 365.25,
+    
+    # 12-MONTH ALL-CAUSE MORTALITY
+    EV_DEATH12M = case_when(
+      !FU_VALID ~ NA_integer_,
+      EV_DEATH == 1 & END_DATE <= FU_12M ~ 1L,
+      TRUE ~ 0L
+    ),
+    
+    EV_DEATH12M_DAYS = as.numeric(
+      pmin(END_DATE, FU_12M) - FU_START
+    ),
+    
+    EV_DEATH12M_YEARS = EV_DEATH12M_DAYS / 365.25
   )
