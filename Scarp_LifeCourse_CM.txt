@@ -99,3 +99,30 @@ df_temp4 <- df_temp3 %>%
     
     EV_DEATH12M_YEARS = EV_DEATH12M_DAYS / 365.25
   )
+
+
+# QC
+# Follow-up eligibility
+df_temp4 %>%
+  count(FAS_DISCHARGE, FU_VALID)
+
+# Mortality counts
+df_temp4 %>%
+  filter(FU_VALID) %>%
+  summarise(
+    N = n(),
+    N_DEATH = sum(EV_DEATH),
+    N_DEATH3M = sum(EV_DEATH3M),
+    N_DEATH12M = sum(EV_DEATH12M),
+    MIN_FU_DAYS = min(EV_DEATH_DAYS),
+    MAX_FU_DAYS = max(EV_DEATH_DAYS)
+  )
+
+# Check inconsistent mortality indicators
+df_temp4 %>%
+  filter(
+    FU_VALID,
+    EV_DEATH3M > EV_DEATH12M |
+      EV_DEATH12M > EV_DEATH
+  ) %>%
+  summarise(N = n())
