@@ -1,14 +1,13 @@
 
 ###########################################################
-#### HEART FAILURE HOSPITALIZATION
+#### ENDOCARDITIS HOSPITALIZATION
 ###########################################################
 
-# Read heart failure events.
-# Restrict to inpatient hospitalizations (SV).
-# POSITION = 1 was used in the extraction for main diagnosis.
+# Read endocarditis events.
+# Restrict to inpatient records with main diagnosis.
 
-HF_OUTCOME <- read_parquet(
-  "/safe/data/APNC/SCARP-TAVIPM/Data/OPERATIONS/EVENTS_HF_OUTCOME_1_1996.parquet"
+ENDOCARDITIS_OUTCOME <- read_parquet(
+  "/safe/data/APNC/SCARP-TAVIPM/Data/DIAGNOSES/EVENTS_ENDOCARDITIS_1_2008.parquet"
 ) %>%
   filter(Reg == "SV") %>%
   select(LopNr, INDATUM) %>%
@@ -16,84 +15,21 @@ HF_OUTCOME <- read_parquet(
   distinct()
 
 
+# Link endocarditis events to eligible patients.
+# Only consider records after index discharge
+# and within observable follow-up.
 
-###########################################################
-#### HOSPITALIZATION EPISODE MAPPING
-###########################################################
-
-# Identify patients eligible for clinical outcome analysis.
-
-LopNrs <- df_temp6 %>%
-  filter(FU_VALID) %>%
-  pull(LopNr)
-
-# Read inpatient hospitalization records.
-
-HOSP_MAP <- read_parquet(
-  "/safe/data/SCARP/DATA_2024/PARQUET/ut_r_par_sv_19328_2023.parquet"
-) %>%
-  filter(LopNr %in% LopNrs) %>%
-  select(LopNr, INDATUM, UTDATUM) %>%
-  mutate(across(c(INDATUM, UTDATUM), as.Date)) %>%
-  
-  # Exclude invalid records from episode construction.
-  # Unmatched HF records will be examined separately.
-  
-  filter(
-    !is.na(INDATUM),
-    !is.na(UTDATUM),
-    INDATUM <= UTDATUM
-  ) %>%
-  distinct() %>%
-  arrange(LopNr, INDATUM, UTDATUM) %>%
-  group_by(LopNr) %>%
-  mutate(
-    # Use the cumulative maximum discharge date
-    # to account for overlapping hospitalization records.
-    
-    PREV_MAX_UT = lag(cummax(as.numeric(UTDATUM))),
-    
-    # A new hospitalization starts when the gap
-    # exceeds one calendar day.
-    
-    NEW_HOSP = is.na(PREV_MAX_UT) |
-      as.numeric(INDATUM) - PREV_MAX_UT > 1,
-    
-    HOSP_ID = cumsum(NEW_HOSP)
-  ) %>%
-  group_by(LopNr, HOSP_ID) %>%
-  mutate(
-    HOSP_INDATUM = min(INDATUM),
-    HOSP_UTDATUM = max(UTDATUM)
-  ) %>%
-  ungroup() %>%
-  select(
-    LopNr, INDATUM,
-    HOSP_ID, HOSP_INDATUM, HOSP_UTDATUM
-  ) %>%
-  distinct()
-
-
-###########################################################
-#### FIRST HF HOSPITALIZATION
-###########################################################
-
-# Link HF records to patients with valid follow-up.
-
-HF_LINKED <- df_temp6 %>%
+ENDOCARDITIS_LINKED <- df_temp7 %>%
   filter(FU_VALID) %>%
   select(LopNr, FU_START, END_DATE) %>%
-  inner_join(HF_OUTCOME, by = "LopNr") %>%
-  
-  # Qualifying HF records within observable follow-up.
-  # Exclude events occurring during index hospitalization.
-  
+  inner_join(ENDOCARDITIS_OUTCOME, by = "LopNr") %>%
   filter(
     INDATUM > FU_START,
     INDATUM <= END_DATE
   ) %>%
   
-  # Identify the corresponding combined hospitalization.
+  # Reuse the combined hospitalization mapping
+  # previously created for heart failure.
   
   left_join(
     HOSP_MAP,
@@ -101,131 +37,128 @@ HF_LINKED <- df_temp6 %>%
   )
 
 
-# Check that HF records match hospitalization episodes.
-# Investigate unmatched records before proceeding.
+# Check unmatched hospitalization records.
+# Stop if any qualifying records cannot be matched.
 
-HF_LINKED %>%
+ENDOCARDITIS_LINKED %>%
   summarise(
-    N_HF_RECORDS = n(),
+    N_RECORDS = n(),
     N_UNMATCHED = sum(is.na(HOSP_INDATUM))
   )
 
-stopifnot(!any(is.na(HF_LINKED$HOSP_INDATUM)))
+stopifnot(!any(is.na(ENDOCARDITIS_LINKED$HOSP_INDATUM)))
 
 
 # Select the first qualifying combined hospitalization
-# after index hospital discharge.
+# for each patient after index discharge.
 
-HF_FIRST <- HF_LINKED %>%
+ENDOCARDITIS_FIRST <- ENDOCARDITIS_LINKED %>%
   filter(
     HOSP_INDATUM > FU_START,
     HOSP_INDATUM <= END_DATE
   ) %>%
   group_by(LopNr) %>%
   summarise(
-    HF_DATE = min(HOSP_INDATUM),
+    ENDOCARDITIS_DATE = min(HOSP_INDATUM),
     .groups = "drop"
   )
 
 
-
 ###########################################################
-#### HF HOSPITALIZATION OUTCOME VARIABLES
+#### ENDOCARDITIS OUTCOME VARIABLES
 ###########################################################
 
-df_temp7 <- df_temp6 %>%
+df_temp8 <- df_temp7 %>%
   ungroup() %>%
-  left_join(HF_FIRST, by = "LopNr") %>%
+  left_join(ENDOCARDITIS_FIRST, by = "LopNr") %>%
   mutate(
-    # COMPETING-RISK EVENT INDICATOR
-    # 0 = Censored without HF hospitalization
-    # 1 = HF hospitalization
-    # 2 = Death before HF hospitalization
+    # Competing-risk event indicator:
+    # 0 = Censored without endocarditis
+    # 1 = Endocarditis hospitalization
+    # 2 = Death before endocarditis
     
-    EV_HF_COMP = case_when(
+    EV_ENDOCARDITIS_COMP = case_when(
       !FU_VALID ~ NA_integer_,
-      
-      !is.na(HF_DATE) ~ 1L,
-      
+      !is.na(ENDOCARDITIS_DATE) ~ 1L,
       EV_DEATH == 1 ~ 2L,
-      
       TRUE ~ 0L
     ),
     
-    # Binary HF event indicator
+    # Binary endocarditis event indicator
     
-    EV_HF = as.integer(EV_HF_COMP == 1),
+    EV_ENDOCARDITIS = as.integer(
+      EV_ENDOCARDITIS_COMP == 1
+    ),
     
-    # End of HF follow-up:
-    # First HF hospitalization, death, emigration,
-    # or administrative end of follow-up.
+    # End of follow-up at the first event,
+    # death, emigration or administrative censoring.
     
-    HF_END_DATE = if_else(
+    ENDOCARDITIS_END_DATE = if_else(
       FU_VALID,
-      pmin(HF_DATE, END_DATE, na.rm = TRUE),
+      pmin(ENDOCARDITIS_DATE, END_DATE, na.rm = TRUE),
       as.Date(NA)
     ),
     
-    # Duration of follow-up from index discharge
+    # Follow-up duration from index hospital discharge
     
-    EV_HF_DAYS = as.numeric(
-      HF_END_DATE - FU_START
+    EV_ENDOCARDITIS_DAYS = as.numeric(
+      ENDOCARDITIS_END_DATE - FU_START
     ),
     
-    EV_HF_YEARS = EV_HF_DAYS / 365.25
+    EV_ENDOCARDITIS_YEARS =
+      EV_ENDOCARDITIS_DAYS / 365.25
   )
 
 
 
-
 ###########################################################
-#### QC - HEART FAILURE HOSPITALIZATION
+#### QC - ENDOCARDITIS HOSPITALIZATION
 ###########################################################
 
-# QC 1: Number of outcome events
+# QC 1: Competing-risk outcome distribution
 
-df_temp7 %>%
+df_temp8 %>%
   filter(FU_VALID) %>%
-  count(EV_HF_COMP)
+  count(EV_ENDOCARDITIS_COMP)
 
 
 # QC 2: Event counts and person-years
 
-df_temp7 %>%
+df_temp8 %>%
   filter(FU_VALID) %>%
   summarise(
     N = n(),
-    N_HF = sum(EV_HF == 1),
-    N_COMP_DEATH = sum(EV_HF_COMP == 2),
-    PERSON_YEARS = sum(EV_HF_YEARS),
-    EVENT_RATE = 100 * N_HF / PERSON_YEARS
+    N_ENDOCARDITIS = sum(EV_ENDOCARDITIS == 1),
+    N_COMP_DEATH = sum(EV_ENDOCARDITIS_COMP == 2),
+    PERSON_YEARS = sum(EV_ENDOCARDITIS_YEARS),
+    EVENT_RATE = 100 * N_ENDOCARDITIS / PERSON_YEARS
   )
 
 
 # QC 3: Date consistency and duplicates
 
-df_temp7 %>%
+df_temp8 %>%
   filter(FU_VALID) %>%
   summarise(
     N_DUPLICATES = n() - n_distinct(LopNr),
     
-    N_HF_BEFORE_DISCHARGE = sum(
-      HF_DATE <= FU_START,
+    N_BEFORE_DISCHARGE = sum(
+      ENDOCARDITIS_DATE <= FU_START,
       na.rm = TRUE
     ),
     
-    N_HF_AFTER_FOLLOWUP = sum(
-      HF_DATE > END_DATE,
+    N_AFTER_FOLLOWUP = sum(
+      ENDOCARDITIS_DATE > END_DATE,
       na.rm = TRUE
     ),
     
     N_NEGATIVE_FU = sum(
-      EV_HF_DAYS < 0,
+      EV_ENDOCARDITIS_DAYS < 0,
       na.rm = TRUE
     ),
     
-    N_HF_DEATH_SAME_DAY = sum(
-      HF_DATE == Death_Dt,
+    N_DEATH_SAME_DAY = sum(
+      ENDOCARDITIS_DATE == Death_Dt,
       na.rm = TRUE
     )
   )
