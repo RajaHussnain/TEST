@@ -1,128 +1,88 @@
 
 ###########################################################
-#### ALL-CAUSE MORTALITY
+#### CARDIOVASCULAR MORTALITY
 ###########################################################
-
-df_temp3 <- df_temp3 %>%
+df_temp5 <- df_temp4 %>%
   ungroup() %>%
   mutate(
-    FINAL_DISCHARGE_DATE = if_else(
-      FAS_DISCHARGE == 1,
-      as.Date(BASELINE_UTDATUM),
-      as.Date(NA)
-    )
-  )
-
-df_temp4 <- df_temp3 %>%
-  mutate(
-    EOS_Date = as.Date("2023-12-31"),
-    
-    across(
-      c(BASELINE_DATE, FINAL_DISCHARGE_DATE,
-        Imig_Dt, EOS_Date, Death_Dt),
-      as.Date
+    # Standardize underlying cause of death
+    CAUSE_ICD10 = toupper(trimws(as.character(ULORSAK))),
+    CAUSE_ICD10 = gsub("[.[:space:]]", "", CAUSE_ICD10),
+    # CARDIOVASCULAR MORTALITY - COMPETING RISKS
+    EV_CVDEATH_COMP = case_when(
+      # Patient without valid follow-up
+      is.na(EV_DEATH) ~ NA_integer_,
+      # No observed death
+      EV_DEATH == 0 ~ 0L,
+      # Death with missing or invalid underlying cause
+      is.na(CAUSE_ICD10) |
+        CAUSE_ICD10 == "" |
+        !grepl("^[A-Z][0-9]{2}", CAUSE_ICD10) ~ 3L,
+      # Death with unknown or unspecified cause
+      grepl("^R9[6-9]", CAUSE_ICD10) ~ 3L,
+      # Cardiovascular death: I00-I99
+      grepl("^I[0-9]{2}", CAUSE_ICD10) ~ 1L,
+      # Non-cardiovascular death
+      TRUE ~ 2L
     ),
-    
-    # START OF FOLLOW-UP
-    FU_START = FINAL_DISCHARGE_DATE,
-    
-    # CENSORING DATE
-    CENSOR_DATE = pmin(
-      Imig_Dt, EOS_Date, na.rm = TRUE
+    # Binary cardiovascular death indicator
+    EV_CVDEATH = as.integer(EV_CVDEATH_COMP == 1),
+    EV_CVDEATH_DAYS = EV_DEATH_DAYS,
+    EV_CVDEATH_YEARS = EV_DEATH_YEARS,
+    # 3-MONTH CARDIOVASCULAR MORTALITY
+    EV_CVDEATH3M_COMP = case_when(
+      is.na(EV_DEATH3M) ~ NA_integer_,
+      EV_DEATH3M == 0 ~ 0L,
+      TRUE ~ EV_CVDEATH_COMP
     ),
-    
-    # VALID FOLLOW-UP
-    FU_VALID =
-      coalesce(FAS_DISCHARGE == 1, FALSE) &
-      !is.na(FU_START) &
-      CENSOR_DATE > FU_START &
-      (is.na(Death_Dt) | Death_Dt > FU_START),
-    
-    # END OF FOLLOW-UP
-    END_DATE = if_else(
-      FU_VALID,
-      pmin(CENSOR_DATE, Death_Dt, na.rm = TRUE),
-      as.Date(NA)
+    EV_CVDEATH3M = as.integer(EV_CVDEATH3M_COMP == 1),
+    EV_CVDEATH3M_DAYS = EV_DEATH3M_DAYS,
+    EV_CVDEATH3M_YEARS = EV_DEATH3M_YEARS,
+    # 12-MONTH CARDIOVASCULAR MORTALITY
+    EV_CVDEATH12M_COMP = case_when(
+      is.na(EV_DEATH12M) ~ NA_integer_,
+      EV_DEATH12M == 0 ~ 0L,
+      TRUE ~ EV_CVDEATH_COMP
     ),
-    
-    # ALL-CAUSE MORTALITY
-    EV_DEATH = case_when(
-      !FU_VALID ~ NA_integer_,
-      !is.na(Death_Dt) & Death_Dt <= CENSOR_DATE ~ 1L,
-      TRUE ~ 0L
-    ),
-    
-    EV_DEATH_DAYS = as.numeric(END_DATE - FU_START),
-    EV_DEATH_YEARS = EV_DEATH_DAYS / 365.25,
-    
-    # HOSPITAL LENGTH OF STAY
-    STAY_LENGTH = as.numeric(
-      BASELINE_UTDATUM - BASELINE_INDATUM
-    ),
-    
-    STAY_LENGTH_TAVI = as.numeric(
-      BASELINE_UTDATUM - BASELINE_DATE
-    ),
-    
-    # FOLLOW-UP HORIZONS
-    FU_3M = lubridate::add_with_rollback(
-      FU_START, lubridate::period(months = 3)
-    ),
-    
-    FU_12M = lubridate::add_with_rollback(
-      FU_START, lubridate::period(months = 12)
-    ),
-    
-    # 3-MONTH ALL-CAUSE MORTALITY
-    EV_DEATH3M = case_when(
-      !FU_VALID ~ NA_integer_,
-      EV_DEATH == 1 & END_DATE <= FU_3M ~ 1L,
-      TRUE ~ 0L
-    ),
-    
-    EV_DEATH3M_DAYS = as.numeric(
-      pmin(END_DATE, FU_3M) - FU_START
-    ),
-    
-    EV_DEATH3M_YEARS = EV_DEATH3M_DAYS / 365.25,
-    
-    # 12-MONTH ALL-CAUSE MORTALITY
-    EV_DEATH12M = case_when(
-      !FU_VALID ~ NA_integer_,
-      EV_DEATH == 1 & END_DATE <= FU_12M ~ 1L,
-      TRUE ~ 0L
-    ),
-    
-    EV_DEATH12M_DAYS = as.numeric(
-      pmin(END_DATE, FU_12M) - FU_START
-    ),
-    
-    EV_DEATH12M_YEARS = EV_DEATH12M_DAYS / 365.25
+    EV_CVDEATH12M = as.integer(EV_CVDEATH12M_COMP == 1),
+    EV_CVDEATH12M_DAYS = EV_DEATH12M_DAYS,
+    EV_CVDEATH12M_YEARS = EV_DEATH12M_YEARS
   )
 
 
-# QC
-# Follow-up eligibility
-df_temp4 %>%
-  count(FAS_DISCHARGE, FU_VALID)
 
-# Mortality counts
-df_temp4 %>%
+#QC
+# Overall cardiovascular mortality
+df_temp5 %>%
+  filter(FU_VALID) %>%
+  count(EV_CVDEATH_COMP)
+
+# 3-month cardiovascular mortality
+df_temp5 %>%
+  filter(FU_VALID) %>%
+  count(EV_CVDEATH3M_COMP)
+
+# 12-month cardiovascular mortality
+df_temp5 %>%
+  filter(FU_VALID) %>%
+  count(EV_CVDEATH12M_COMP)
+
+# Summary of all mortality events
+df_temp5 %>%
   filter(FU_VALID) %>%
   summarise(
     N = n(),
     N_DEATH = sum(EV_DEATH),
+    N_CVDEATH = sum(EV_CVDEATH),
+    N_NONCVDEATH = sum(EV_CVDEATH_COMP == 2),
+    N_UNKNOWN_DEATH = sum(EV_CVDEATH_COMP == 3),
     N_DEATH3M = sum(EV_DEATH3M),
+    N_CVDEATH3M = sum(EV_CVDEATH3M),
     N_DEATH12M = sum(EV_DEATH12M),
-    MIN_FU_DAYS = min(EV_DEATH_DAYS),
-    MAX_FU_DAYS = max(EV_DEATH_DAYS)
+    N_CVDEATH12M = sum(EV_CVDEATH12M)
   )
 
-# Check inconsistent mortality indicators
-df_temp4 %>%
-  filter(
-    FU_VALID,
-    EV_DEATH3M > EV_DEATH12M |
-      EV_DEATH12M > EV_DEATH
-  ) %>%
-  summarise(N = n())
+# Investigate unknown causes of death
+df_temp5 %>%
+  filter(FU_VALID, EV_CVDEATH_COMP == 3) %>%
+  count(ULORSAK, sort = TRUE)
