@@ -2,53 +2,43 @@
 ###########################################################
 #### CARDIOVASCULAR MORTALITY
 ###########################################################
+
 df_temp5 <- df_temp4 %>%
-  ungroup() %>%
   mutate(
-    # Standardize underlying cause of death
-    CAUSE_ICD10 = toupper(trimws(as.character(ULORSAK))),
-    CAUSE_ICD10 = gsub("[.[:space:]]", "", CAUSE_ICD10),
-    # CARDIOVASCULAR MORTALITY - COMPETING RISKS
+    # CARDIOVASCULAR DEATH
     EV_CVDEATH_COMP = case_when(
-      # Patient without valid follow-up
       is.na(EV_DEATH) ~ NA_integer_,
-      # No observed death
       EV_DEATH == 0 ~ 0L,
-      # Death with missing or invalid underlying cause
-      is.na(CAUSE_ICD10) |
-        CAUSE_ICD10 == "" |
-        !grepl("^[A-Z][0-9]{2}", CAUSE_ICD10) ~ 3L,
-      # Death with unknown or unspecified cause
-      grepl("^R9[6-9]", CAUSE_ICD10) ~ 3L,
-      # Cardiovascular death: I00-I99
-      grepl("^I[0-9]{2}", CAUSE_ICD10) ~ 1L,
-      # Non-cardiovascular death
+      grepl("^I[0-9]{2}", toupper(trimws(ULORSAK))) ~ 1L,
       TRUE ~ 2L
     ),
-    # Binary cardiovascular death indicator
+    
     EV_CVDEATH = as.integer(EV_CVDEATH_COMP == 1),
     EV_CVDEATH_DAYS = EV_DEATH_DAYS,
     EV_CVDEATH_YEARS = EV_DEATH_YEARS,
+    
     # 3-MONTH CARDIOVASCULAR MORTALITY
     EV_CVDEATH3M_COMP = case_when(
       is.na(EV_DEATH3M) ~ NA_integer_,
       EV_DEATH3M == 0 ~ 0L,
       TRUE ~ EV_CVDEATH_COMP
     ),
+    
     EV_CVDEATH3M = as.integer(EV_CVDEATH3M_COMP == 1),
     EV_CVDEATH3M_DAYS = EV_DEATH3M_DAYS,
     EV_CVDEATH3M_YEARS = EV_DEATH3M_YEARS,
+    
     # 12-MONTH CARDIOVASCULAR MORTALITY
     EV_CVDEATH12M_COMP = case_when(
       is.na(EV_DEATH12M) ~ NA_integer_,
       EV_DEATH12M == 0 ~ 0L,
       TRUE ~ EV_CVDEATH_COMP
     ),
+    
     EV_CVDEATH12M = as.integer(EV_CVDEATH12M_COMP == 1),
     EV_CVDEATH12M_DAYS = EV_DEATH12M_DAYS,
     EV_CVDEATH12M_YEARS = EV_DEATH12M_YEARS
   )
-
 
 
 #QC
@@ -67,22 +57,14 @@ df_temp5 %>%
   filter(FU_VALID) %>%
   count(EV_CVDEATH12M_COMP)
 
-# Summary of all mortality events
+# Check missing or unspecified underlying causes
 df_temp5 %>%
-  filter(FU_VALID) %>%
+  filter(FU_VALID, EV_DEATH == 1) %>%
   summarise(
-    N = n(),
-    N_DEATH = sum(EV_DEATH),
-    N_CVDEATH = sum(EV_CVDEATH),
-    N_NONCVDEATH = sum(EV_CVDEATH_COMP == 2),
-    N_UNKNOWN_DEATH = sum(EV_CVDEATH_COMP == 3),
-    N_DEATH3M = sum(EV_DEATH3M),
-    N_CVDEATH3M = sum(EV_CVDEATH3M),
-    N_DEATH12M = sum(EV_DEATH12M),
-    N_CVDEATH12M = sum(EV_CVDEATH12M)
+    N_MISSING_CAUSE = sum(
+      is.na(ULORSAK) | trimws(ULORSAK) == ""
+    ),
+    N_UNSPECIFIED_CAUSE = sum(
+      grepl("^R9[6-9]", ULORSAK)
+    )
   )
-
-# Investigate unknown causes of death
-df_temp5 %>%
-  filter(FU_VALID, EV_CVDEATH_COMP == 3) %>%
-  count(ULORSAK, sort = TRUE)
