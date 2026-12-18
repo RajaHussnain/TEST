@@ -1,14 +1,51 @@
-# Missing 30-day assessment
 df_temp6 %>%
-  filter(FAS == 1, is.na(PM_30D)) %>%
-  count(BASELINE_YEAR)
+  filter(
+    FAS == 1,
+    BASELINE_YEAR < 2023,
+    is.na(PM_1YR)
+  ) %>%
+  mutate(
+    REASON = case_when(
+      !is.na(Death_Dt) &
+        Death_Dt < BASELINE_DATE ~ "Death before TAVI",
 
-# Missing one-year assessment
-df_temp6 %>%
-  filter(FAS == 1, is.na(PM_1YR)) %>%
-  count(BASELINE_YEAR)
+      !is.na(Imig_Dt) &
+        Imig_Dt < PM_1YR_DATE ~ "Emigration",
 
-# Unknown discharge timing
+      PM_OBS_END < BASELINE_DATE ~ "Invalid observation period",
+
+      TRUE ~ "Other"
+    )
+  ) %>%
+  count(BASELINE_YEAR, REASON)
+
+
+#EXTRA
 df_temp6 %>%
-  filter(FAS == 1, PM_30D == 1, is.na(PM_INHOSP)) %>%
-  count(excl_missing_hosp)
+  filter(
+    excl_CIED == 1,
+    CIED_DATE == BASELINE_DATE
+  ) %>%
+  count(
+    excl_AR,
+    excl_age,
+    excl_AVR,
+    excl_aterpnr
+  )
+
+#EXTRA check from SWENTRY
+df_temp6 %>%
+  filter(
+    excl_CIED == 1,
+    CIED_DATE == BASELINE_DATE,
+    excl_AR == 0,
+    excl_age == 0,
+    excl_AVR == 0,
+    excl_aterpnr == 0
+  ) %>%
+  count(
+    PACEMAKER,
+    LABPACEMAKER,
+    AVDPACEMAKER,
+    PACEMAKER_FOLLOWING_TAVI
+  )
