@@ -1,111 +1,14 @@
-
-###########################################################
-#### PACEMAKER IMPLANTATION
-###########################################################
-PM <- read_parquet("/safe/data/APNC/SCARP-TAVIPM/Data/OPERATIONS/EVENTS_PM.parquet") %>%
-  select(LopNr, PM_DATE) %>%
-  mutate(PM_DATE = as.Date(PM_DATE)) %>%
-  filter(!is.na(PM_DATE)) %>%
-  distinct()
-
-# First PM event on or after TAVI
-PM_FIRST <- df_temp5 %>%
-  ungroup() %>%
-  filter(FAS == 1) %>%
-  select(LopNr, BASELINE_DATE) %>%
-  inner_join(PM, by = "LopNr") %>%
-  filter(PM_DATE >= BASELINE_DATE) %>%
-  group_by(LopNr) %>%
-  summarise(PM_DATE_RAW = min(PM_DATE), .groups = "drop")
-
-df_temp6 <- df_temp5 %>%
-  ungroup() %>%
-  left_join(PM_FIRST, by = "LopNr") %>%
-  mutate(
-    # End of PM observation
-    PM_EOS = as.Date("2023-12-31"),
-    PM_CENSOR_DATE = pmin(PM_EOS, Imig_Dt, na.rm = TRUE),
-    PM_OBS_END = pmin(PM_CENSOR_DATE, Death_Dt, na.rm = TRUE),
-    # PM event during observable follow-up
-    PM_DATE = if_else(
-      !is.na(PM_DATE_RAW) & PM_DATE_RAW <= PM_OBS_END,
-      PM_DATE_RAW,
-      as.Date(NA)
-    ),
-    # Time from TAVI to PM implantation
-    PM_DAYS = as.numeric(PM_DATE - BASELINE_DATE),
-    # PM assessment horizons
-    PM_30D_DATE = BASELINE_DATE + 30,
-    PM_1YR_DATE = lubridate::add_with_rollback(BASELINE_DATE, lubridate::period(months = 12)),
-    # PM implantation within 30 days
-    PM_30D = case_when(
-      !coalesce(FAS == 1, FALSE) | is.na(BASELINE_DATE) | PM_OBS_END < BASELINE_DATE ~ NA_integer_,
-      !is.na(PM_DAYS) & PM_DAYS >= 0 & PM_DAYS <= 30 ~ 1L,
-      PM_OBS_END >= PM_30D_DATE ~ 0L,
-      !is.na(Death_Dt) & Death_Dt <= PM_CENSOR_DATE ~ 0L,
-      TRUE ~ NA_integer_
-    ),
-    # PM implantation within one year
-    PM_1YR = case_when(
-      !coalesce(FAS == 1, FALSE) | is.na(BASELINE_DATE) | PM_OBS_END < BASELINE_DATE ~ NA_integer_,
-      !is.na(PM_DATE) & PM_DATE <= PM_1YR_DATE ~ 1L,
-      PM_OBS_END >= PM_1YR_DATE ~ 0L,
-      !is.na(Death_Dt) & Death_Dt <= PM_CENSOR_DATE ~ 0L,
-      TRUE ~ NA_integer_
-    ),
-    # In-hospital PM among patients with PM within 30 days
-    PM_INHOSP = case_when(
-      PM_30D == 1 &
-        !is.na(BASELINE_UTDATUM) &
-        BASELINE_UTDATUM >= BASELINE_DATE &
-        PM_DATE <= BASELINE_UTDATUM ~ 1L,
-      PM_30D == 1 &
-        !is.na(BASELINE_UTDATUM) &
-        BASELINE_UTDATUM >= BASELINE_DATE &
-        PM_DATE > BASELINE_UTDATUM ~ 0L,
-      TRUE ~ NA_integer_
-    ),
-    # PM timing category
-    PM_TIMING = case_when(
-      PM_30D == 1 & PM_INHOSP == 1 ~ "Predischarge within 30 days",
-      PM_30D == 1 & PM_INHOSP == 0 ~ "Postdischarge within 30 days",
-      PM_30D == 1 & is.na(PM_INHOSP) ~ "Unknown discharge timing",
-      PM_30D == 0 & PM_1YR == 1 ~ "Day 31 to 1 year",
-      PM_1YR == 0 ~ "No observed PM within 1 year",
-      TRUE ~ NA_character_
-    )
-  )
-
-#QC
-# PM implantation within 30 days
-df_temp6 %>% filter(FAS == 1) %>% count(PM_30D)
-# PM implantation within one year
-df_temp6 %>% filter(FAS == 1) %>% count(PM_1YR)
-# Timing of implantation
-df_temp6 %>% filter(FAS == 1, PM_30D == 1) %>% count(PM_INHOSP, PM_TIMING)
-# PM implantation in post-discharge analysis population
-df_temp6 %>% filter(FAS_DISCHARGE == 1) %>% count(PM_30D)
-# Summary of time to implantation
-df_temp6 %>% filter(FAS == 1, PM_30D == 1) %>%
-  summarise(
-    N = n(),
-    MEAN = mean(PM_DAYS),
-    SD = sd(PM_DAYS),
-    MEDIAN = median(PM_DAYS),
-    MIN = min(PM_DAYS),
-    MAX = max(PM_DAYS)
-  )
-# Check duplicate patients
-df_temp6 %>% count(LopNr) %>% filter(n > 1)
-
-
-# A new check for those who got on the first day as TAVI 
+# Missing 30-day assessment
 df_temp6 %>%
-  filter(
-    excl_CIED == 1,
-    CIED_DATE == BASELINE_DATE
-  ) %>%
-  summarise(N = n())
+  filter(FAS == 1, is.na(PM_30D)) %>%
+  count(BASELINE_YEAR)
 
-# EXTRA
-names(Pacemaker_intervention)
+# Missing one-year assessment
+df_temp6 %>%
+  filter(FAS == 1, is.na(PM_1YR)) %>%
+  count(BASELINE_YEAR)
+
+# Unknown discharge timing
+df_temp6 %>%
+  filter(FAS == 1, PM_30D == 1, is.na(PM_INHOSP)) %>%
+  count(excl_missing_hosp)
