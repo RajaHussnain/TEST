@@ -1,70 +1,111 @@
 
 ###########################################################
-#### CARDIOVASCULAR MORTALITY
+#### PACEMAKER IMPLANTATION
 ###########################################################
+PM <- read_parquet("/safe/data/APNC/SCARP-TAVIPM/Data/OPERATIONS/EVENTS_PM.parquet") %>%
+  select(LopNr, PM_DATE) %>%
+  mutate(PM_DATE = as.Date(PM_DATE)) %>%
+  filter(!is.na(PM_DATE)) %>%
+  distinct()
 
-df_temp5 <- df_temp4 %>%
+# First PM event on or after TAVI
+PM_FIRST <- df_temp5 %>%
+  ungroup() %>%
+  filter(FAS == 1) %>%
+  select(LopNr, BASELINE_DATE) %>%
+  inner_join(PM, by = "LopNr") %>%
+  filter(PM_DATE >= BASELINE_DATE) %>%
+  group_by(LopNr) %>%
+  summarise(PM_DATE_RAW = min(PM_DATE), .groups = "drop")
+
+df_temp6 <- df_temp5 %>%
+  ungroup() %>%
+  left_join(PM_FIRST, by = "LopNr") %>%
   mutate(
-    # CARDIOVASCULAR DEATH
-    EV_CVDEATH_COMP = case_when(
-      is.na(EV_DEATH) ~ NA_integer_,
-      EV_DEATH == 0 ~ 0L,
-      grepl("^I[0-9]{2}", toupper(trimws(ULORSAK))) ~ 1L,
-      TRUE ~ 2L
+    # End of PM observation
+    PM_EOS = as.Date("2023-12-31"),
+    PM_CENSOR_DATE = pmin(PM_EOS, Imig_Dt, na.rm = TRUE),
+    PM_OBS_END = pmin(PM_CENSOR_DATE, Death_Dt, na.rm = TRUE),
+    # PM event during observable follow-up
+    PM_DATE = if_else(
+      !is.na(PM_DATE_RAW) & PM_DATE_RAW <= PM_OBS_END,
+      PM_DATE_RAW,
+      as.Date(NA)
     ),
-    
-    EV_CVDEATH = as.integer(EV_CVDEATH_COMP == 1),
-    EV_CVDEATH_DAYS = EV_DEATH_DAYS,
-    EV_CVDEATH_YEARS = EV_DEATH_YEARS,
-    
-    # 3-MONTH CARDIOVASCULAR MORTALITY
-    EV_CVDEATH3M_COMP = case_when(
-      is.na(EV_DEATH3M) ~ NA_integer_,
-      EV_DEATH3M == 0 ~ 0L,
-      TRUE ~ EV_CVDEATH_COMP
+    # Time from TAVI to PM implantation
+    PM_DAYS = as.numeric(PM_DATE - BASELINE_DATE),
+    # PM assessment horizons
+    PM_30D_DATE = BASELINE_DATE + 30,
+    PM_1YR_DATE = lubridate::add_with_rollback(BASELINE_DATE, lubridate::period(months = 12)),
+    # PM implantation within 30 days
+    PM_30D = case_when(
+      !coalesce(FAS == 1, FALSE) | is.na(BASELINE_DATE) | PM_OBS_END < BASELINE_DATE ~ NA_integer_,
+      !is.na(PM_DAYS) & PM_DAYS >= 0 & PM_DAYS <= 30 ~ 1L,
+      PM_OBS_END >= PM_30D_DATE ~ 0L,
+      !is.na(Death_Dt) & Death_Dt <= PM_CENSOR_DATE ~ 0L,
+      TRUE ~ NA_integer_
     ),
-    
-    EV_CVDEATH3M = as.integer(EV_CVDEATH3M_COMP == 1),
-    EV_CVDEATH3M_DAYS = EV_DEATH3M_DAYS,
-    EV_CVDEATH3M_YEARS = EV_DEATH3M_YEARS,
-    
-    # 12-MONTH CARDIOVASCULAR MORTALITY
-    EV_CVDEATH12M_COMP = case_when(
-      is.na(EV_DEATH12M) ~ NA_integer_,
-      EV_DEATH12M == 0 ~ 0L,
-      TRUE ~ EV_CVDEATH_COMP
+    # PM implantation within one year
+    PM_1YR = case_when(
+      !coalesce(FAS == 1, FALSE) | is.na(BASELINE_DATE) | PM_OBS_END < BASELINE_DATE ~ NA_integer_,
+      !is.na(PM_DATE) & PM_DATE <= PM_1YR_DATE ~ 1L,
+      PM_OBS_END >= PM_1YR_DATE ~ 0L,
+      !is.na(Death_Dt) & Death_Dt <= PM_CENSOR_DATE ~ 0L,
+      TRUE ~ NA_integer_
     ),
-    
-    EV_CVDEATH12M = as.integer(EV_CVDEATH12M_COMP == 1),
-    EV_CVDEATH12M_DAYS = EV_DEATH12M_DAYS,
-    EV_CVDEATH12M_YEARS = EV_DEATH12M_YEARS
-  )
-
-
-#QC
-# Overall cardiovascular mortality
-df_temp5 %>%
-  filter(FU_VALID) %>%
-  count(EV_CVDEATH_COMP)
-
-# 3-month cardiovascular mortality
-df_temp5 %>%
-  filter(FU_VALID) %>%
-  count(EV_CVDEATH3M_COMP)
-
-# 12-month cardiovascular mortality
-df_temp5 %>%
-  filter(FU_VALID) %>%
-  count(EV_CVDEATH12M_COMP)
-
-# Check missing or unspecified underlying causes
-df_temp5 %>%
-  filter(FU_VALID, EV_DEATH == 1) %>%
-  summarise(
-    N_MISSING_CAUSE = sum(
-      is.na(ULORSAK) | trimws(ULORSAK) == ""
+    # In-hospital PM among patients with PM within 30 days
+    PM_INHOSP = case_when(
+      PM_30D == 1 &
+        !is.na(BASELINE_UTDATUM) &
+        BASELINE_UTDATUM >= BASELINE_DATE &
+        PM_DATE <= BASELINE_UTDATUM ~ 1L,
+      PM_30D == 1 &
+        !is.na(BASELINE_UTDATUM) &
+        BASELINE_UTDATUM >= BASELINE_DATE &
+        PM_DATE > BASELINE_UTDATUM ~ 0L,
+      TRUE ~ NA_integer_
     ),
-    N_UNSPECIFIED_CAUSE = sum(
-      grepl("^R9[6-9]", ULORSAK)
+    # PM timing category
+    PM_TIMING = case_when(
+      PM_30D == 1 & PM_INHOSP == 1 ~ "Predischarge within 30 days",
+      PM_30D == 1 & PM_INHOSP == 0 ~ "Postdischarge within 30 days",
+      PM_30D == 1 & is.na(PM_INHOSP) ~ "Unknown discharge timing",
+      PM_30D == 0 & PM_1YR == 1 ~ "Day 31 to 1 year",
+      PM_1YR == 0 ~ "No observed PM within 1 year",
+      TRUE ~ NA_character_
     )
   )
+
+#QC
+# PM implantation within 30 days
+df_temp6 %>% filter(FAS == 1) %>% count(PM_30D)
+# PM implantation within one year
+df_temp6 %>% filter(FAS == 1) %>% count(PM_1YR)
+# Timing of implantation
+df_temp6 %>% filter(FAS == 1, PM_30D == 1) %>% count(PM_INHOSP, PM_TIMING)
+# PM implantation in post-discharge analysis population
+df_temp6 %>% filter(FAS_DISCHARGE == 1) %>% count(PM_30D)
+# Summary of time to implantation
+df_temp6 %>% filter(FAS == 1, PM_30D == 1) %>%
+  summarise(
+    N = n(),
+    MEAN = mean(PM_DAYS),
+    SD = sd(PM_DAYS),
+    MEDIAN = median(PM_DAYS),
+    MIN = min(PM_DAYS),
+    MAX = max(PM_DAYS)
+  )
+# Check duplicate patients
+df_temp6 %>% count(LopNr) %>% filter(n > 1)
+
+
+# A new check for those who got on the first day as TAVI 
+df_temp6 %>%
+  filter(
+    excl_CIED == 1,
+    CIED_DATE == BASELINE_DATE
+  ) %>%
+  summarise(N = n())
+
+# EXTRA
+names(Pacemaker_intervention)
